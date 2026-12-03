@@ -3,7 +3,7 @@ import { z } from "zod";
 import { zValidator } from "@hono/zod-validator";
 
 import { ID, Query, createAdminClient } from "@/lib/supabase";
-import { sessionMiddleware } from "@/lib/session-middleware";
+import { verifyWorkspaceMemberId, withWorkspaceAuth } from "@/lib/auth-middleware";
 import {
   DATABASE_ID,
   MEMBERS_ID,
@@ -12,7 +12,7 @@ import {
   TEAMS_ID,
 } from "@/config";
 import { can } from "@/lib/permissions/engine";
-import { getMemberPermissionProfile, logPermissionAudit } from "@/lib/permissions/server";
+import { logPermissionAudit } from "@/lib/permissions/server";
 import { Member } from "@/features/members/types";
 import {
   addTeamMemberSchema,
@@ -26,17 +26,11 @@ const app = new Hono()
   // 1. List teams for workspace
   .get(
     "/",
-    sessionMiddleware,
     zValidator("query", z.object({ workspaceId: z.string() })),
+    withWorkspaceAuth({ includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
       const { workspaceId } = c.req.valid("query");
-
-      const profile = await getMemberPermissionProfile(databases, workspaceId, user.$id);
-      if (!profile) {
-        return c.json({ error: "Unauthorized" }, 401);
-      }
 
       const { users } = await createAdminClient();
 
@@ -112,17 +106,11 @@ const app = new Hono()
   // 2. Org hierarchy & tree
   .get(
     "/hierarchy",
-    sessionMiddleware,
     zValidator("query", z.object({ workspaceId: z.string() })),
+    withWorkspaceAuth({ includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
       const { workspaceId } = c.req.valid("query");
-
-      const profile = await getMemberPermissionProfile(databases, workspaceId, user.$id);
-      if (!profile) {
-        return c.json({ error: "Unauthorized" }, 401);
-      }
 
       const { users } = await createAdminClient();
 
@@ -181,21 +169,25 @@ const app = new Hono()
   // 3. Create team
   .post(
     "/",
-    sessionMiddleware,
     zValidator("json", createTeamSchema),
+    withWorkspaceAuth({ includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
+      const profile = c.get("permissionProfile");
       const { workspaceId, name, description, leadMemberId, parentTeamId } =
         c.req.valid("json");
 
-      const profile = await getMemberPermissionProfile(databases, workspaceId, user.$id);
-      if (!profile) {
-        return c.json({ error: "Unauthorized" }, 401);
-      }
-
       if (!can(profile, "workspace:settings.edit") && !can(profile, "members:roles.assign")) {
         return c.json({ error: "Forbidden: insufficient permissions to manage teams" }, 403);
+      }
+
+      let resolvedLeadMemberId: string | null = null;
+      if (leadMemberId) {
+        const validLead = await verifyWorkspaceMemberId(databases, workspaceId, leadMemberId);
+        if (!validLead) {
+          return c.json({ error: "Invalid leadMemberId: must belong to workspace members" }, 400);
+        }
+        resolvedLeadMemberId = validLead.$id || validLead.id;
       }
 
       const teamId = ID.unique();
@@ -207,13 +199,13 @@ const app = new Hono()
           workspaceId,
           name,
           description: description || null,
-          leadMemberId: leadMemberId || null,
+          leadMemberId: resolvedLeadMemberId,
           parentTeamId: parentTeamId || null,
         }
       );
 
       // If lead member specified, add to team_members
-      if (leadMemberId) {
+      if (resolvedLeadMemberId) {
         try {
           await databases.createDocument(
             DATABASE_ID,
@@ -221,7 +213,7 @@ const app = new Hono()
             ID.unique(),
             {
               teamId,
-              memberId: leadMemberId,
+              memberId: resolvedLeadMemberId,
             }
           );
         } catch {
@@ -235,7 +227,7 @@ const app = new Hono()
         action: "CREATE",
         entityType: "TEAM",
         entityId: teamId,
-        newValues: { name, leadMemberId, parentTeamId },
+        newValues: { name, leadMemberId: resolvedLeadMemberId, parentTeamId },
       });
 
       return c.json({ data: team });
@@ -245,26 +237,34 @@ const app = new Hono()
   // 4. Update team
   .patch(
     "/:teamId",
-    sessionMiddleware,
     zValidator("json", updateTeamSchema),
+    withWorkspaceAuth({ resource: "org_team", includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
+      const profile = c.get("permissionProfile");
+      const team = c.get("resolvedResource") as Team;
       const { teamId } = c.req.param();
       const updates = c.req.valid("json");
 
-      const team = await databases.getDocument<Team>(DATABASE_ID, TEAMS_ID, teamId);
-      if (!team) {
-        return c.json({ error: "Team not found" }, 404);
-      }
-
-      const profile = await getMemberPermissionProfile(databases, team.workspaceId, user.$id);
-      if (!profile) {
-        return c.json({ error: "Unauthorized" }, 401);
-      }
-
       if (!can(profile, "workspace:settings.edit") && !can(profile, "members:roles.assign")) {
         return c.json({ error: "Forbidden" }, 403);
+      }
+
+      let resolvedLeadUpdate: string | null | undefined = undefined;
+      if (updates.leadMemberId !== undefined) {
+        if (updates.leadMemberId) {
+          const validLead = await verifyWorkspaceMemberId(
+            databases,
+            team.workspaceId,
+            updates.leadMemberId
+          );
+          if (!validLead) {
+            return c.json({ error: "Invalid leadMemberId: must belong to workspace members" }, 400);
+          }
+          resolvedLeadUpdate = validLead.$id || validLead.id;
+        } else {
+          resolvedLeadUpdate = null;
+        }
       }
 
       const updated = await databases.updateDocument(
@@ -274,7 +274,7 @@ const app = new Hono()
         {
           ...(updates.name ? { name: updates.name } : {}),
           ...(updates.description !== undefined ? { description: updates.description } : {}),
-          ...(updates.leadMemberId !== undefined ? { leadMemberId: updates.leadMemberId } : {}),
+          ...(resolvedLeadUpdate !== undefined ? { leadMemberId: resolvedLeadUpdate } : {}),
           ...(updates.parentTeamId !== undefined ? { parentTeamId: updates.parentTeamId } : {}),
         }
       );
@@ -295,21 +295,12 @@ const app = new Hono()
   // 5. Delete team
   .delete(
     "/:teamId",
-    sessionMiddleware,
+    withWorkspaceAuth({ resource: "org_team", includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
+      const profile = c.get("permissionProfile");
+      const team = c.get("resolvedResource") as Team;
       const { teamId } = c.req.param();
-
-      const team = await databases.getDocument<Team>(DATABASE_ID, TEAMS_ID, teamId);
-      if (!team) {
-        return c.json({ error: "Team not found" }, 404);
-      }
-
-      const profile = await getMemberPermissionProfile(databases, team.workspaceId, user.$id);
-      if (!profile) {
-        return c.json({ error: "Unauthorized" }, 401);
-      }
 
       if (!can(profile, "workspace:settings.edit") && !can(profile, "members:roles.assign")) {
         return c.json({ error: "Forbidden" }, 403);
@@ -350,21 +341,10 @@ const app = new Hono()
   // 6. Get team members
   .get(
     "/:teamId/members",
-    sessionMiddleware,
+    withWorkspaceAuth({ resource: "org_team", includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
       const { teamId } = c.req.param();
-
-      const team = await databases.getDocument<Team>(DATABASE_ID, TEAMS_ID, teamId);
-      if (!team) {
-        return c.json({ error: "Team not found" }, 404);
-      }
-
-      const profile = await getMemberPermissionProfile(databases, team.workspaceId, user.$id);
-      if (!profile) {
-        return c.json({ error: "Unauthorized" }, 401);
-      }
 
       const { users } = await createAdminClient();
 
@@ -405,33 +385,30 @@ const app = new Hono()
   // 7. Add member to team
   .post(
     "/:teamId/members",
-    sessionMiddleware,
     zValidator("json", addTeamMemberSchema),
+    withWorkspaceAuth({ resource: "org_team", includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
+      const profile = c.get("permissionProfile");
+      const team = c.get("resolvedResource") as Team;
       const { teamId } = c.req.param();
       const { memberId } = c.req.valid("json");
-
-      const team = await databases.getDocument<Team>(DATABASE_ID, TEAMS_ID, teamId);
-      if (!team) {
-        return c.json({ error: "Team not found" }, 404);
-      }
-
-      const profile = await getMemberPermissionProfile(databases, team.workspaceId, user.$id);
-      if (!profile) {
-        return c.json({ error: "Unauthorized" }, 401);
-      }
 
       if (!can(profile, "workspace:settings.edit") && !can(profile, "members:roles.assign")) {
         return c.json({ error: "Forbidden" }, 403);
       }
 
+      const validMember = await verifyWorkspaceMemberId(databases, team.workspaceId, memberId);
+      if (!validMember) {
+        return c.json({ error: "Invalid memberId: must belong to workspace members" }, 400);
+      }
+      const targetMemberId = validMember.$id || validMember.id;
+
       // Check existing
       const existing = await databases.listDocuments(
         DATABASE_ID,
         TEAM_MEMBERS_ID,
-        [Query.equal("teamId", teamId), Query.equal("memberId", memberId)]
+        [Query.equal("teamId", teamId), Query.equal("memberId", targetMemberId)]
       );
       if (existing.total > 0) {
         return c.json({ data: existing.documents[0] });
@@ -443,7 +420,7 @@ const app = new Hono()
         ID.unique(),
         {
           teamId,
-          memberId,
+          memberId: targetMemberId,
         }
       );
 
@@ -454,21 +431,11 @@ const app = new Hono()
   // 8. Remove member from team
   .delete(
     "/:teamId/members/:memberId",
-    sessionMiddleware,
+    withWorkspaceAuth({ resource: "org_team", includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
+      const profile = c.get("permissionProfile");
       const { teamId, memberId } = c.req.param();
-
-      const team = await databases.getDocument<Team>(DATABASE_ID, TEAMS_ID, teamId);
-      if (!team) {
-        return c.json({ error: "Team not found" }, 404);
-      }
-
-      const profile = await getMemberPermissionProfile(databases, team.workspaceId, user.$id);
-      if (!profile) {
-        return c.json({ error: "Unauthorized" }, 401);
-      }
 
       if (!can(profile, "workspace:settings.edit") && !can(profile, "members:roles.assign")) {
         return c.json({ error: "Forbidden" }, 403);

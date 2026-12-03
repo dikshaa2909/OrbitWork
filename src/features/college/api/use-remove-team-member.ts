@@ -32,6 +32,7 @@ export const useRemoveTeamMember = () => {
       queryClient.invalidateQueries({ queryKey: ["college-guide-dashboard"] });
       queryClient.invalidateQueries({ queryKey: ["college-teams"] });
       queryClient.invalidateQueries({ queryKey: ["batch-overview"] });
+      queryClient.invalidateQueries({ queryKey: ["workspace-bootstrap"] });
     },
     onError: (err: Error) => {
       toast.error(err.message || "Failed to remove student");

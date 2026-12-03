@@ -6,7 +6,6 @@ import { endOfMonth, startOfMonth, subMonths } from "date-fns";
 import { ID, Query, DocumentModel, createAdminClient } from "@/lib/supabase";
 
 import { TaskStatus } from "@/features/tasks/types";
-import { getMember } from "@/features/members/utils";
 import { Member } from "@/features/members/types";
 
 import {
@@ -19,10 +18,10 @@ import {
   SPRINTS_ID,
   TASKS_ID,
 } from "@/config";
-import { sessionMiddleware } from "@/lib/session-middleware";
+import { verifyWorkspaceMemberId, withWorkspaceAuth } from "@/lib/auth-middleware";
 import { Context } from "hono";
 import { can } from "@/lib/permissions/engine";
-import { getMemberPermissionProfile, logPermissionAudit } from "@/lib/permissions/server";
+import { logPermissionAudit } from "@/lib/permissions/server";
 import { Role } from "@/features/roles/types";
 
 import { createProjectSchema, updateProjectSchema } from "../schemas";
@@ -35,17 +34,15 @@ const deny = (c: Context, key: string) =>
 const app = new Hono()
   .post(
     "/",
-    sessionMiddleware,
     zValidator("form", createProjectSchema),
+    withWorkspaceAuth({ includeCollegePersona: false }),
     async (c) => {
       const databases = c.get("databases");
       const storage = c.get("storage");
-      const user = c.get("user");
+      const profile = c.get("permissionProfile");
 
       const { name, image, workspaceId } = c.req.valid("form");
 
-      const profile = await getMemberPermissionProfile(databases, workspaceId, user.$id);
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
       if (!can(profile, "projects:create")) return deny(c, "projects:create");
 
       let uploadedImageUrl: string | undefined;
@@ -79,26 +76,15 @@ const app = new Hono()
   )
   .get(
     "/",
-    sessionMiddleware,
     zValidator("query", z.object({ workspaceId: z.string() })),
+    withWorkspaceAuth({ includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
 
       const { workspaceId } = c.req.valid("query");
 
       if (!workspaceId) {
         return c.json({ error: "Missing workspaceId" }, 400);
-      }
-
-      const member = await getMember({
-        databases,
-        workspaceId,
-        userId: user.$id,
-      });
-
-      if (!member) {
-        return c.json({ error: "Unauthorized" }, 401);
       }
 
       const projects = await databases.listDocuments<Project>(
@@ -115,51 +101,25 @@ const app = new Hono()
   )
   .get(
     "/:projectId",
-    sessionMiddleware,
+    withWorkspaceAuth({ resource: "project", includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
-      const databases = c.get("databases");
-      const { projectId } = c.req.param();
-
-      const project = await databases.getDocument<Project>(
-        DATABASE_ID,
-        PROJECTS_ID,
-        projectId,
-      );
-
-      const member = await getMember({
-        databases,
-        workspaceId: project.workspaceId,
-        userId: user.$id,
-      });
-
-      if (!member) {
-        return c.json({ error: "Unauthorized" }, 401);
-      }
+      const project = c.get("resolvedResource") as Project;
 
       return c.json({ data: project });
     }
   )
   .patch(
     "/:projectId",
-    sessionMiddleware,
     zValidator("form", updateProjectSchema),
+    withWorkspaceAuth({ resource: "project", includeCollegePersona: false }),
     async (c) => {
       const databases = c.get("databases");
       const storage = c.get("storage");
-      const user = c.get("user");
+      const profile = c.get("permissionProfile");
 
       const { projectId } = c.req.param();
       const { name, image } = c.req.valid("form");
 
-      const existingProject = await databases.getDocument<Project>(
-        DATABASE_ID,
-        PROJECTS_ID,
-        projectId,
-      );
-
-      const profile = await getMemberPermissionProfile(databases, existingProject.workspaceId, user.$id);
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
       if (!can(profile, "projects:edit", { projectId })) return deny(c, "projects:edit");
 
       let uploadedImageUrl: string | undefined;
@@ -194,21 +154,14 @@ const app = new Hono()
   )
   .delete(
     "/:projectId",
-    sessionMiddleware,
+    withWorkspaceAuth({ resource: "project", includeCollegePersona: false }),
     async (c) => {
       const databases = c.get("databases");
-      const user = c.get("user");
+      const profile = c.get("permissionProfile");
+      const existingProject = c.get("resolvedResource") as Project;
 
       const { projectId } = c.req.param();
 
-      const existingProject = await databases.getDocument<Project>(
-        DATABASE_ID,
-        PROJECTS_ID,
-        projectId,
-      );
-
-      const profile = await getMemberPermissionProfile(databases, existingProject.workspaceId, user.$id);
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
       if (!can(profile, "projects:delete", { projectId })) return deny(c, "projects:delete");
 
       // Clean up project tasks
@@ -246,28 +199,11 @@ const app = new Hono()
   )
   .get(
     "/:projectId/analytics",
-    sessionMiddleware,
+    withWorkspaceAuth({ resource: "project", includeCollegePersona: false }),
     async (c) => {
       const databases = c.get("databases");
-      const user = c.get("user");
+      const member = c.get("member");
       const { projectId } = c.req.param();
-
-      const project = await databases.getDocument<Project>(
-        DATABASE_ID,
-        PROJECTS_ID,
-        projectId
-      );
-
-      const member = await getMember({
-        databases,
-        workspaceId: project.workspaceId,
-        userId: user.$id,
-      });
-
-
-      if (!member) {
-        return c.json({ error: "Unauthorized" }, 401);
-      }
 
       const now = new Date();
       const thisMonthStart = startOfMonth(now);
@@ -428,25 +364,10 @@ const app = new Hono()
   // List project member overrides
   .get(
     "/:projectId/members",
-    sessionMiddleware,
+    withWorkspaceAuth({ resource: "project", includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
       const { projectId } = c.req.param();
-
-      const project = await databases.getDocument<Project>(
-        DATABASE_ID,
-        PROJECTS_ID,
-        projectId
-      );
-      if (!project) {
-        return c.json({ error: "Project not found" }, 404);
-      }
-
-      const profile = await getMemberPermissionProfile(databases, project.workspaceId, user.$id);
-      if (!profile) {
-        return c.json({ error: "Unauthorized" }, 401);
-      }
 
       const { users } = await createAdminClient();
 
@@ -524,7 +445,6 @@ const app = new Hono()
   // Set project member role override
   .post(
     "/:projectId/members",
-    sessionMiddleware,
     zValidator(
       "json",
       z.object({
@@ -532,25 +452,13 @@ const app = new Hono()
         roleId: z.string().nullable().optional(),
       })
     ),
+    withWorkspaceAuth({ resource: "project", includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
+      const profile = c.get("permissionProfile");
+      const project = c.get("resolvedResource") as Project;
       const { projectId } = c.req.param();
       const { memberId, roleId } = c.req.valid("json");
-
-      const project = await databases.getDocument<Project>(
-        DATABASE_ID,
-        PROJECTS_ID,
-        projectId
-      );
-      if (!project) {
-        return c.json({ error: "Project not found" }, 404);
-      }
-
-      const profile = await getMemberPermissionProfile(databases, project.workspaceId, user.$id);
-      if (!profile) {
-        return c.json({ error: "Unauthorized" }, 401);
-      }
 
       if (
         !can(profile, "projects:members.manage", { projectId }) &&
@@ -560,13 +468,28 @@ const app = new Hono()
         return c.json({ error: "Forbidden: cannot manage project members" }, 403);
       }
 
+      const validMember = await verifyWorkspaceMemberId(databases, project.workspaceId, memberId);
+      if (!validMember) {
+        return c.json({ error: "Invalid memberId: must belong to workspace members" }, 400);
+      }
+      const resolvedMemberId = validMember.$id || validMember.id;
+
+      if (roleId) {
+        const targetRole = await databases
+          .getDocument<Role>(DATABASE_ID, ROLES_ID, roleId)
+          .catch(() => null);
+        if (!targetRole || targetRole.workspaceId !== project.workspaceId) {
+          return c.json({ error: "Role does not belong to this workspace" }, 400);
+        }
+      }
+
       // Check existing project_member
       const existing = await databases.listDocuments<{ id?: string; $id?: string }>(
         DATABASE_ID,
         PROJECT_MEMBERS_ID,
         [
           Query.equal("projectId", projectId),
-          Query.equal("memberId", memberId),
+          Query.equal("memberId", resolvedMemberId),
         ]
       );
 
@@ -586,7 +509,7 @@ const app = new Hono()
           ID.unique(),
           {
             projectId,
-            memberId,
+            memberId: resolvedMemberId,
             roleId: roleId || null,
           }
         );
@@ -597,7 +520,7 @@ const app = new Hono()
         actorMemberId: profile.id,
         action: "ASSIGN",
         entityType: "PROJECT_OVERRIDE",
-        entityId: memberId,
+        entityId: resolvedMemberId,
         newValues: { projectId, roleId },
       });
 
@@ -607,25 +530,12 @@ const app = new Hono()
   // Remove project member override (reverts to workspace role)
   .delete(
     "/:projectId/members/:memberId",
-    sessionMiddleware,
+    withWorkspaceAuth({ resource: "project", includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
+      const profile = c.get("permissionProfile");
+      const project = c.get("resolvedResource") as Project;
       const { projectId, memberId } = c.req.param();
-
-      const project = await databases.getDocument<Project>(
-        DATABASE_ID,
-        PROJECTS_ID,
-        projectId
-      );
-      if (!project) {
-        return c.json({ error: "Project not found" }, 404);
-      }
-
-      const profile = await getMemberPermissionProfile(databases, project.workspaceId, user.$id);
-      if (!profile) {
-        return c.json({ error: "Unauthorized" }, 401);
-      }
 
       if (
         !can(profile, "projects:members.manage", { projectId }) &&

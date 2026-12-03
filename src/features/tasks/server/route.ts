@@ -2,15 +2,14 @@ import { z } from "zod";
 import { Hono } from "hono";
 import { zValidator } from "@hono/zod-validator";
 
-import { getMember } from "@/features/members/utils";
 import { Member } from "@/features/members/types";
 import { Project } from "@/features/projects/types";
 
 import { createAdminClient, getAdminDatabases, ID, Query } from "@/lib/supabase";
-import { sessionMiddleware } from "@/lib/session-middleware";
+import { verifyWorkspaceMemberId, withWorkspaceAuth } from "@/lib/auth-middleware";
 import { Context } from "hono";
 import { can } from "@/lib/permissions/engine";
-import { getMemberPermissionProfile } from "@/lib/permissions/server";
+import { enforceCollegeTaskGate } from "./college-gate";
 import {
   ACADEMIC_TEAM_MEMBERS_ID,
   ACADEMIC_TEAMS_ID,
@@ -23,7 +22,6 @@ import {
   TASK_LINKS_ID,
   TASKS_ID,
   TEAM_GUIDES_ID,
-  WORKSPACES_ID,
 } from "@/config";
 
 import {
@@ -48,23 +46,11 @@ const deny = (c: Context, key: string) =>
   c.json({ error: `Forbidden: '${key}' permission required`, requiredPermission: key, canRequest: true }, 403);
 
 const app = new Hono()
-  .delete("/:taskId", sessionMiddleware, async (c) => {
-    const user = c.get("user");
+  .delete("/:taskId", withWorkspaceAuth({ resource: "task" }), async (c) => {
     const databases = c.get("databases");
+    const profile = c.get("permissionProfile");
+    const task = c.get("resolvedResource") as Task;
     const { taskId } = c.req.param();
-
-    const task = await databases.getDocument<Task>(
-      DATABASE_ID,
-      TASKS_ID,
-      taskId
-    );
-
-    if (!task) {
-      return c.json({ error: "Task not found" }, 404);
-    }
-
-    const profile = await getMemberPermissionProfile(databases, task.workspaceId, user.$id);
-    if (!profile) return c.json({ error: "Unauthorized" }, 401);
 
     const allowed = can(profile, "tasks:delete.any", {
       projectId: task.projectId,
@@ -81,7 +67,6 @@ const app = new Hono()
   })
   .get(
     "/",
-    sessionMiddleware,
     zValidator(
       "query",
       z.object({
@@ -97,10 +82,11 @@ const app = new Hono()
         dueDate: z.string().nullish(),
       })
     ),
+    withWorkspaceAuth(),
     async (c) => {
       const { users } = await createAdminClient();
       const databases = c.get("databases");
-      const user = c.get("user");
+      const profile = c.get("permissionProfile");
 
       const {
         workspaceId,
@@ -114,11 +100,6 @@ const app = new Hono()
         assigneeId,
         dueDate,
       } = c.req.valid("query");
-
-      const profile = await getMemberPermissionProfile(databases, workspaceId, user.$id);
-      if (!profile) {
-        return c.json({ error: "Unauthorized" }, 401);
-      }
 
       const query = [
         Query.equal("workspaceId", workspaceId),
@@ -230,11 +211,12 @@ const app = new Hono()
   )
   .post(
     "/",
-    sessionMiddleware,
     zValidator("json", createTaskSchema),
+    withWorkspaceAuth({ includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
+      const workspace = c.get("workspace");
+      const profile = c.get("permissionProfile");
       const {
         name,
         status,
@@ -246,23 +228,47 @@ const app = new Hono()
         type,
         priority,
         parentId,
-        reporterId,
         storyPoints,
         estimatedHours,
         sprintId,
       } = c.req.valid("json");
 
-      const profile = await getMemberPermissionProfile(databases, workspaceId, user.$id);
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
       if (!can(profile, "tasks:create", { projectId })) {
         return deny(c, "tasks:create");
       }
+
+      // Verify project belongs to the authenticated workspace
+      const projectDoc = await databases
+        .getDocument<Project>(DATABASE_ID, PROJECTS_ID, projectId)
+        .catch(() => null);
+      if (!projectDoc || projectDoc.workspaceId !== workspaceId) {
+        return c.json({ error: "Project does not belong to this workspace" }, 400);
+      }
+
+      // Verify assigneeId is a valid public.members.id (TEXT) in this workspace (never raw auth.users UUID)
+      let resolvedAssigneeId = assigneeId;
+      if (assigneeId && assigneeId !== "UNASSIGNED") {
+        const validMember = await verifyWorkspaceMemberId(databases, workspaceId, assigneeId);
+        if (!validMember) {
+          return c.json({ error: "Invalid assignee: must be a member ID in this workspace" }, 400);
+        }
+        resolvedAssigneeId = validMember.$id || validMember.id;
+      }
+
+      // Enforce student DONE -> IN_REVIEW gatekeeper on task creation as well
+      const gateDecision = await enforceCollegeTaskGate({
+        databases,
+        workspace,
+        profile,
+        projectId,
+        requestedStatus: status,
+      });
 
       const highestPositionTask = await databases.listDocuments<Task>(
         DATABASE_ID,
         TASKS_ID,
         [
-          Query.equal("status", status),
+          Query.equal("status", gateDecision.status),
           Query.equal("workspaceId", workspaceId),
           Query.orderAsc("position"),
           Query.limit(1),
@@ -296,20 +302,28 @@ const app = new Hono()
         ID.unique(),
         {
           name,
-          status,
+          status: gateDecision.status,
           workspaceId,
           projectId,
           dueDate: finalDueDate,
-          assigneeId,
+          assigneeId: resolvedAssigneeId,
           position: newPosition,
           description: description || null,
           type: type || TaskType.TASK,
           priority: priority || TaskPriority.MEDIUM,
           parentId: parentId || null,
-          reporterId: reporterId || profile.id,
+          reporterId: profile.id,
           storyPoints: storyPoints || null,
           estimatedHours: estimatedHours || null,
           sprintId: sprintId || null,
+          ...(gateDecision.verified_by !== undefined
+            ? { verified_by: gateDecision.verified_by, verified_at: gateDecision.verified_at }
+            : {}),
+          ...(gateDecision.status === TaskStatus.DONE && workspace.type === "COLLEGE"
+            ? { verification_status: "APPROVED" }
+            : gateDecision.status === TaskStatus.IN_REVIEW && workspace.type === "COLLEGE"
+            ? { verification_status: "PENDING_GUIDE_REVIEW" }
+            : {}),
         }
       );
 
@@ -337,26 +351,15 @@ const app = new Hono()
   )
   .patch(
     "/:taskId",
-    sessionMiddleware,
     zValidator("json", updateTaskSchema),
+    withWorkspaceAuth({ resource: "task", includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
+      const workspace = c.get("workspace");
+      const profile = c.get("permissionProfile");
+      const existingTask = c.get("resolvedResource") as Task;
       const updates = c.req.valid("json");
       const { taskId } = c.req.param();
-
-      const existingTask = await databases.getDocument<Task>(
-        DATABASE_ID,
-        TASKS_ID,
-        taskId
-      );
-
-      if (!existingTask) {
-        return c.json({ error: "Task not found" }, 404);
-      }
-
-      const profile = await getMemberPermissionProfile(databases, existingTask.workspaceId, user.$id);
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
 
       const canEdit = can(profile, "tasks:edit.any", {
         projectId: existingTask.projectId,
@@ -373,30 +376,35 @@ const app = new Hono()
       const payload: Record<string, unknown> = {};
       if (updates.name !== undefined) payload.name = updates.name;
       if (updates.status !== undefined) {
-        if (updates.status === TaskStatus.DONE) {
-          const canVerify =
-            can(profile, "college:tasks.verify") ||
-            (profile.role?.level !== undefined && profile.role.level <= 10);
-
-          if (canVerify) {
-            payload.status = TaskStatus.DONE;
+        const targetProjectId = updates.projectId ?? existingTask.projectId;
+        const gate = await enforceCollegeTaskGate({
+          databases,
+          workspace,
+          profile,
+          projectId: targetProjectId,
+          requestedStatus: updates.status,
+        });
+        payload.status = gate.status;
+        if (gate.verified_by !== undefined) payload.verified_by = gate.verified_by;
+        if (gate.verified_at !== undefined) payload.verified_at = gate.verified_at;
+        if (workspace.type === "COLLEGE") {
+          if (gate.status === TaskStatus.DONE) {
             payload.verification_status = "APPROVED";
-            payload.verified_at = new Date().toISOString();
-            payload.verified_by = profile.id;
-          } else {
-            // Student / Lead gatekeeper: redirect to IN_REVIEW pending guide verification
-            payload.status = TaskStatus.IN_REVIEW;
-            payload.verification_status = "PENDING_GUIDE_REVIEW";
-          }
-        } else {
-          payload.status = updates.status;
-          if (updates.status === TaskStatus.IN_REVIEW) {
+          } else if (gate.status === TaskStatus.IN_REVIEW) {
             payload.verification_status = "PENDING_GUIDE_REVIEW";
           }
         }
       }
       if (updates.description !== undefined) payload.description = updates.description;
-      if (updates.projectId !== undefined) payload.projectId = updates.projectId;
+      if (updates.projectId !== undefined) {
+        const targetProject = await databases
+          .getDocument<Project>(DATABASE_ID, PROJECTS_ID, updates.projectId)
+          .catch(() => null);
+        if (!targetProject || targetProject.workspaceId !== existingTask.workspaceId) {
+          return c.json({ error: "Target project does not belong to this workspace" }, 400);
+        }
+        payload.projectId = updates.projectId;
+      }
       if (updates.dueDate !== undefined) {
         if (updates.dueDate) {
           payload.dueDate = typeof updates.dueDate === "string"
@@ -406,11 +414,25 @@ const app = new Hono()
           payload.dueDate = existingTask.dueDate;
         }
       }
-      if (updates.assigneeId !== undefined) payload.assigneeId = updates.assigneeId;
+      if (updates.assigneeId !== undefined) {
+        if (updates.assigneeId && updates.assigneeId !== "UNASSIGNED") {
+          const validMember = await verifyWorkspaceMemberId(
+            databases,
+            existingTask.workspaceId,
+            updates.assigneeId
+          );
+          if (!validMember) {
+            return c.json({ error: "Invalid assignee: must be a member ID in this workspace" }, 400);
+          }
+          payload.assigneeId = validMember.$id || validMember.id;
+        } else {
+          payload.assigneeId = updates.assigneeId;
+        }
+      }
       if (updates.type !== undefined) payload.type = updates.type;
       if (updates.priority !== undefined) payload.priority = updates.priority;
       if (updates.parentId !== undefined) payload.parentId = updates.parentId;
-      if (updates.reporterId !== undefined) payload.reporterId = updates.reporterId;
+      // Do not trust client-supplied reporterId to alter task ownership
       if (updates.storyPoints !== undefined) payload.storyPoints = updates.storyPoints;
       if (updates.estimatedHours !== undefined) payload.estimatedHours = updates.estimatedHours;
       if (updates.sprintId !== undefined) payload.sprintId = updates.sprintId;
@@ -435,7 +457,7 @@ const app = new Hono()
               action: "STATUS_CHANGED",
               field: "status",
               oldValue: existingTask.status,
-              newValue: updates.status,
+              newValue: (payload.status as string) || updates.status,
             }
           );
         } catch {
@@ -446,24 +468,11 @@ const app = new Hono()
       return c.json({ data: task });
     }
   )
-  .get("/:taskId", sessionMiddleware, async (c) => {
-    const currentUser = c.get("user");
+  .get("/:taskId", withWorkspaceAuth({ resource: "task" }), async (c) => {
     const databases = c.get("databases");
+    const profile = c.get("permissionProfile");
+    const task = c.get("resolvedResource") as Task;
     const { users } = await createAdminClient();
-    const { taskId } = c.req.param();
-
-    const task = await databases.getDocument<Task>(
-      DATABASE_ID,
-      TASKS_ID,
-      taskId
-    );
-
-    if (!task) {
-      return c.json({ error: "Task not found" }, 404);
-    }
-
-    const profile = await getMemberPermissionProfile(databases, task.workspaceId, currentUser.$id);
-    if (!profile) return c.json({ error: "Unauthorized" }, 401);
 
     if (
       !can(profile, "tasks:view.all", {
@@ -475,24 +484,43 @@ const app = new Hono()
     }
 
     const [project, member] = await Promise.all([
-      databases.getDocument<Project>(
-        DATABASE_ID,
-        PROJECTS_ID,
-        task.projectId
-      ),
-      databases.getDocument<Member>(
-        DATABASE_ID,
-        MEMBERS_ID,
-        task.assigneeId
-      ),
+      databases
+        .getDocument<Project>(DATABASE_ID, PROJECTS_ID, task.projectId)
+        .catch(() => null),
+      task.assigneeId
+        ? databases
+            .getDocument<Member>(DATABASE_ID, MEMBERS_ID, task.assigneeId)
+            .catch(() => null)
+        : Promise.resolve(null),
     ]);
 
-    const u = await users.get(member.userId);
-    const assignee = {
-      ...member,
-      name: u.name || u.email,
-      email: u.email,
-    };
+    if (!project) {
+      return c.json({ error: "Project not found" }, 404);
+    }
+
+    let assignee: Member & { name: string; email: string };
+    if (member) {
+      const u = await users.get(member.userId).catch(() => null);
+      assignee = {
+        ...member,
+        name: u?.name || u?.email || "Member",
+        email: u?.email || "",
+      };
+    } else {
+      assignee = {
+        $id: task.assigneeId || "",
+        id: task.assigneeId || "",
+        created_at: task.created_at,
+        updated_at: task.updated_at,
+        $createdAt: task.$createdAt,
+        $updatedAt: task.$updatedAt,
+        workspaceId: task.workspaceId,
+        userId: "",
+        role: "MEMBER" as Member["role"],
+        name: "Unassigned",
+        email: "",
+      };
+    }
 
     return c.json({
       data: {
@@ -504,7 +532,6 @@ const app = new Hono()
   })
   .post(
     "/bulk-update",
-    sessionMiddleware,
     zValidator(
       "json",
       z.object({
@@ -518,12 +545,30 @@ const app = new Hono()
         ),
       })
     ),
+    withWorkspaceAuth({
+      includeCollegePersona: false,
+      resolveWorkspaceId: async (c) => {
+        const body = await c.req.raw.clone().json().catch(() => null);
+        const firstId = body?.tasks?.[0]?.$id || body?.tasks?.[0]?.id;
+        if (!firstId || typeof firstId !== "string") return undefined;
+        const adminDb = getAdminDatabases("tasks:bulk-update-ws");
+        const firstTask = await adminDb
+          .getDocument<Task>(DATABASE_ID, TASKS_ID, firstId)
+          .catch(() => null);
+        return firstTask?.workspaceId;
+      },
+    }),
     async (c) => {
       const databases = c.get("databases");
-      const user = c.get("user");
+      const workspace = c.get("workspace");
+      const workspaceId = c.get("workspaceId");
+      const profile = c.get("permissionProfile");
       const { tasks } = c.req.valid("json");
 
       const taskIds = tasks.map((t) => t.$id || t.id || "").filter(Boolean);
+      if (taskIds.length === 0) {
+        return c.json({ error: "No tasks provided" }, 400);
+      }
 
       const tasksToUpdate = await databases.listDocuments<Task>(
         DATABASE_ID,
@@ -531,55 +576,71 @@ const app = new Hono()
         [Query.contains("$id", taskIds)]
       );
 
-      const workspaceIds = new Set(
-        tasksToUpdate.documents.map((task) => task.workspaceId)
+      if (tasksToUpdate.documents.length !== taskIds.length) {
+        return c.json({ error: "One or more tasks were not found" }, 404);
+      }
+
+      const hasForeignTask = tasksToUpdate.documents.some(
+        (doc) => doc.workspaceId !== workspaceId
       );
-      if (workspaceIds.size !== 1) {
-        return c.json({ error: "All tasks must belong to the same workspace" });
+      if (hasForeignTask) {
+        return c.json({ error: "All tasks must belong to the same workspace" }, 400);
       }
 
-      const workspaceId = workspaceIds.values().next().value;
-      if (!workspaceId) {
-        return c.json({ error: "Workspace ID is required" }, 400);
-      }
-
-      const profile = await getMemberPermissionProfile(databases, workspaceId, user.$id);
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
+      const taskMap = new Map(
+        tasksToUpdate.documents.map((doc) => [doc.$id || doc.id, doc])
+      );
 
       if (!can(profile, "tasks:bulk_edit") && !can(profile, "tasks:transition")) {
         return deny(c, "tasks:transition");
       }
 
-      const canVerify =
-        can(profile, "college:tasks.verify") ||
-        (profile.role?.level !== undefined && profile.role.level <= 10);
+      for (const existing of tasksToUpdate.documents) {
+        const canMove =
+          can(profile, "tasks:transition", {
+            projectId: existing.projectId,
+            resource: { reporterId: existing.reporterId, assigneeId: existing.assigneeId },
+          }) ||
+          can(profile, "tasks:edit.any", {
+            projectId: existing.projectId,
+            resource: { reporterId: existing.reporterId, assigneeId: existing.assigneeId },
+          });
+        if (!canMove) {
+          return deny(c, "tasks:transition");
+        }
+      }
 
       const updatedTasks = await Promise.all(
         tasks.map(async (task) => {
           const taskId = task.$id || task.id;
           if (!taskId) return null;
+          const existing = taskMap.get(taskId);
+          if (!existing) return null;
 
-          let targetStatus = task.status;
+          const gate = await enforceCollegeTaskGate({
+            databases,
+            workspace,
+            profile,
+            projectId: existing.projectId,
+            requestedStatus: task.status,
+          });
+
           const extraFields: Record<string, unknown> = {};
-
-          if (task.status === TaskStatus.DONE) {
-            if (canVerify) {
+          if (gate.verified_by !== undefined) extraFields.verified_by = gate.verified_by;
+          if (gate.verified_at !== undefined) extraFields.verified_at = gate.verified_at;
+          if (workspace.type === "COLLEGE") {
+            if (gate.status === TaskStatus.DONE) {
               extraFields.verification_status = "APPROVED";
-              extraFields.verified_at = new Date().toISOString();
-              extraFields.verified_by = profile.id;
-            } else {
-              targetStatus = TaskStatus.IN_REVIEW;
+            } else if (gate.status === TaskStatus.IN_REVIEW) {
               extraFields.verification_status = "PENDING_GUIDE_REVIEW";
             }
-          } else if (task.status === TaskStatus.IN_REVIEW) {
-            extraFields.verification_status = "PENDING_GUIDE_REVIEW";
           }
 
           return databases.updateDocument<Task>(
             DATABASE_ID,
             TASKS_ID,
             taskId,
-            { status: targetStatus, position: task.position, ...extraFields }
+            { status: gate.status, position: task.position, ...extraFields }
           );
         })
       );
@@ -588,31 +649,10 @@ const app = new Hono()
     }
   )
   // Comments endpoints
-  .get("/:taskId/comments", sessionMiddleware, async (c) => {
-    const user = c.get("user");
+  .get("/:taskId/comments", withWorkspaceAuth({ resource: "task" }), async (c) => {
     const databases = c.get("databases");
     const { users } = await createAdminClient();
     const { taskId } = c.req.param();
-
-    const task = await databases.getDocument<Task>(
-      DATABASE_ID,
-      TASKS_ID,
-      taskId
-    );
-
-    if (!task) {
-      return c.json({ error: "Task not found" }, 404);
-    }
-
-    const member = await getMember({
-      databases,
-      workspaceId: task.workspaceId,
-      userId: user.$id,
-    });
-
-    if (!member) {
-      return c.json({ error: "Unauthorized" }, 401);
-    }
 
     const comments = await databases.listDocuments<Comment>(
       DATABASE_ID,
@@ -662,69 +702,52 @@ const app = new Hono()
   })
   .post(
     "/:taskId/comments",
-    sessionMiddleware,
     zValidator("json", createCommentSchema),
+    withWorkspaceAuth({ resource: "task" }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
+      const workspace = c.get("workspace");
+      const profile = c.get("permissionProfile");
+      const collegePersona = c.get("collegePersona");
+      const task = c.get("resolvedResource") as Task;
       const { taskId } = c.req.param();
       const { content } = c.req.valid("json");
-
-      const task = await databases.getDocument<Task>(
-        DATABASE_ID,
-        TASKS_ID,
-        taskId
-      );
-
-      if (!task) {
-        return c.json({ error: "Task not found" }, 404);
-      }
-
-      const profile = await getMemberPermissionProfile(databases, task.workspaceId, user.$id);
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
 
       let isAllowedToComment =
         can(profile, "comments:create", { projectId: task.projectId }) ||
         can(profile, "tasks:comments.create", { projectId: task.projectId });
 
-      if (!isAllowedToComment) {
-        // In College mode, check if user is assigned guide, HOD, or team student
-        const adminDatabases = getAdminDatabases("tasks:comment-create");
-        const [wsDoc, teamDoc] = await Promise.all([
-          adminDatabases.getDocument<{ type?: string }>(DATABASE_ID, WORKSPACES_ID, task.workspaceId).catch(() => null),
-          adminDatabases.listDocuments<{ id: string; lead_member_id?: string }>(
-            DATABASE_ID,
-            ACADEMIC_TEAMS_ID,
-            [Query.equal("project_id", task.projectId), Query.limit(1)]
-          ).catch(() => ({ documents: [] })),
-        ]);
+      if (!isAllowedToComment && workspace.type === "COLLEGE") {
+        if (collegePersona?.isHod || profile.role.level <= 1) {
+          isAllowedToComment = true;
+        } else {
+          const adminDatabases = getAdminDatabases("tasks:comment-create");
+          const teamDoc = await adminDatabases
+            .listDocuments<{ id: string }>(DATABASE_ID, ACADEMIC_TEAMS_ID, [
+              Query.equal("project_id", task.projectId),
+              Query.limit(1),
+            ])
+            .catch(() => ({ documents: [] }));
 
-        if (wsDoc?.type === "COLLEGE") {
-          // Check HOD / Admin level
-          if (profile.role?.level !== undefined && profile.role.level <= 10) {
-            isAllowedToComment = true;
-          } else if (teamDoc.documents.length > 0) {
+          if (teamDoc.documents.length > 0) {
             const team = teamDoc.documents[0];
-            // Check if actor is an assigned guide of the team
-            const guideMatch = await adminDatabases.listDocuments<{ id: string }>(
-              DATABASE_ID,
-              TEAM_GUIDES_ID,
-              [Query.equal("team_id", team.id), Query.contains("guide_member_id", [profile.id, user.$id])]
-            ).catch(() => ({ documents: [] }));
+            const [guideMatch, studentMatch] = await Promise.all([
+              adminDatabases
+                .listDocuments<{ id: string }>(DATABASE_ID, TEAM_GUIDES_ID, [
+                  Query.equal("team_id", team.id),
+                  Query.equal("guide_member_id", profile.id),
+                ])
+                .catch(() => ({ documents: [] })),
+              adminDatabases
+                .listDocuments<{ id: string }>(DATABASE_ID, ACADEMIC_TEAM_MEMBERS_ID, [
+                  Query.equal("team_id", team.id),
+                  Query.equal("member_id", profile.id),
+                ])
+                .catch(() => ({ documents: [] })),
+            ]);
 
-            if (guideMatch.documents.length > 0) {
+            if (guideMatch.documents.length > 0 || studentMatch.documents.length > 0) {
               isAllowedToComment = true;
-            } else {
-              // Check if actor is a student member of this team
-              const studentMatch = await adminDatabases.listDocuments<{ id: string }>(
-                DATABASE_ID,
-                ACADEMIC_TEAM_MEMBERS_ID,
-                [Query.equal("team_id", team.id), Query.equal("member_id", profile.id)]
-              ).catch(() => ({ documents: [] }));
-
-              if (studentMatch.documents.length > 0) {
-                isAllowedToComment = true;
-              }
             }
           }
         }
@@ -767,31 +790,17 @@ const app = new Hono()
       return c.json({ data: comment });
     }
   )
-  .delete("/:taskId/comments/:commentId", sessionMiddleware, async (c) => {
-    const user = c.get("user");
+  .delete("/:taskId/comments/:commentId", withWorkspaceAuth({ resource: "task" }), async (c) => {
     const databases = c.get("databases");
+    const profile = c.get("permissionProfile");
+    const task = c.get("resolvedResource") as Task;
     const { taskId, commentId } = c.req.param();
 
-    const task = await databases.getDocument<Task>(
-      DATABASE_ID,
-      TASKS_ID,
-      taskId
-    );
+    const comment = await databases
+      .getDocument<Comment>(DATABASE_ID, COMMENTS_ID, commentId)
+      .catch(() => null);
 
-    if (!task) {
-      return c.json({ error: "Task not found" }, 404);
-    }
-
-    const profile = await getMemberPermissionProfile(databases, task.workspaceId, user.$id);
-    if (!profile) return c.json({ error: "Unauthorized" }, 401);
-
-    const comment = await databases.getDocument<Comment>(
-      DATABASE_ID,
-      COMMENTS_ID,
-      commentId
-    );
-
-    if (!comment) {
+    if (!comment || comment.taskId !== taskId) {
       return c.json({ error: "Comment not found" }, 404);
     }
 
@@ -809,31 +818,10 @@ const app = new Hono()
     return c.json({ data: { $id: commentId, id: commentId } });
   })
   // Activity log endpoint
-  .get("/:taskId/activity", sessionMiddleware, async (c) => {
-    const user = c.get("user");
+  .get("/:taskId/activity", withWorkspaceAuth({ resource: "task" }), async (c) => {
     const databases = c.get("databases");
     const { users } = await createAdminClient();
     const { taskId } = c.req.param();
-
-    const task = await databases.getDocument<Task>(
-      DATABASE_ID,
-      TASKS_ID,
-      taskId
-    );
-
-    if (!task) {
-      return c.json({ error: "Task not found" }, 404);
-    }
-
-    const member = await getMember({
-      databases,
-      workspaceId: task.workspaceId,
-      userId: user.$id,
-    });
-
-    if (!member) {
-      return c.json({ error: "Unauthorized" }, 401);
-    }
 
     const activity = await databases.listDocuments<TaskActivity>(
       DATABASE_ID,
@@ -882,30 +870,9 @@ const app = new Hono()
     return c.json({ data: { documents: populatedActivity, total: populatedActivity.length } });
   })
   // Task Links endpoints
-  .get("/:taskId/links", sessionMiddleware, async (c) => {
-    const user = c.get("user");
+  .get("/:taskId/links", withWorkspaceAuth({ resource: "task" }), async (c) => {
     const databases = c.get("databases");
     const { taskId } = c.req.param();
-
-    const task = await databases.getDocument<Task>(
-      DATABASE_ID,
-      TASKS_ID,
-      taskId
-    );
-
-    if (!task) {
-      return c.json({ error: "Task not found" }, 404);
-    }
-
-    const member = await getMember({
-      databases,
-      workspaceId: task.workspaceId,
-      userId: user.$id,
-    });
-
-    if (!member) {
-      return c.json({ error: "Unauthorized" }, 401);
-    }
 
     const links = await databases.listDocuments<TaskLink>(
       DATABASE_ID,
@@ -931,29 +898,24 @@ const app = new Hono()
   })
   .post(
     "/:taskId/links",
-    sessionMiddleware,
     zValidator("json", createTaskLinkSchema),
+    withWorkspaceAuth({ resource: "task" }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
+      const profile = c.get("permissionProfile");
+      const task = c.get("resolvedResource") as Task;
       const { taskId } = c.req.param();
       const { targetTaskId, linkType } = c.req.valid("json");
 
-      const task = await databases.getDocument<Task>(
-        DATABASE_ID,
-        TASKS_ID,
-        taskId
-      );
-
-      if (!task) {
-        return c.json({ error: "Task not found" }, 404);
-      }
-
-      const profile = await getMemberPermissionProfile(databases, task.workspaceId, user.$id);
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
-
       if (!can(profile, "tasks:edit.any", { projectId: task.projectId })) {
         return deny(c, "tasks:edit.any");
+      }
+
+      const targetTask = await databases
+        .getDocument<Task>(DATABASE_ID, TASKS_ID, targetTaskId)
+        .catch(() => null);
+      if (!targetTask || targetTask.workspaceId !== task.workspaceId) {
+        return c.json({ error: "Target task must belong to this workspace" }, 400);
       }
 
       const link = await databases.createDocument<TaskLink>(
@@ -970,26 +932,24 @@ const app = new Hono()
       return c.json({ data: link });
     }
   )
-  .delete("/:taskId/links/:linkId", sessionMiddleware, async (c) => {
-    const user = c.get("user");
+  .delete("/:taskId/links/:linkId", withWorkspaceAuth({ resource: "task" }), async (c) => {
     const databases = c.get("databases");
+    const profile = c.get("permissionProfile");
+    const task = c.get("resolvedResource") as Task;
     const { taskId, linkId } = c.req.param();
-
-    const task = await databases.getDocument<Task>(
-      DATABASE_ID,
-      TASKS_ID,
-      taskId
-    );
-
-    if (!task) {
-      return c.json({ error: "Task not found" }, 404);
-    }
-
-    const profile = await getMemberPermissionProfile(databases, task.workspaceId, user.$id);
-    if (!profile) return c.json({ error: "Unauthorized" }, 401);
 
     if (!can(profile, "tasks:edit.any", { projectId: task.projectId })) {
       return deny(c, "tasks:edit.any");
+    }
+
+    const existingLink = await databases
+      .getDocument<TaskLink>(DATABASE_ID, TASK_LINKS_ID, linkId)
+      .catch(() => null);
+    if (
+      !existingLink ||
+      (existingLink.sourceTaskId !== taskId && existingLink.targetTaskId !== taskId)
+    ) {
+      return c.json({ error: "Task link not found" }, 404);
     }
 
     await databases.deleteDocument(DATABASE_ID, TASK_LINKS_ID, linkId);
@@ -999,22 +959,11 @@ const app = new Hono()
   // Labels endpoints
   .get(
     "/workspace-labels",
-    sessionMiddleware,
     zValidator("query", z.object({ workspaceId: z.string() })),
+    withWorkspaceAuth(),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
       const { workspaceId } = c.req.valid("query");
-
-      const member = await getMember({
-        databases,
-        workspaceId,
-        userId: user.$id,
-      });
-
-      if (!member) {
-        return c.json({ error: "Unauthorized" }, 401);
-      }
 
       const labels = await databases.listDocuments<Label>(
         DATABASE_ID,
@@ -1027,15 +976,12 @@ const app = new Hono()
   )
   .post(
     "/workspace-labels",
-    sessionMiddleware,
     zValidator("json", createLabelSchema),
+    withWorkspaceAuth(),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
+      const profile = c.get("permissionProfile");
       const { workspaceId, name, color } = c.req.valid("json");
-
-      const profile = await getMemberPermissionProfile(databases, workspaceId, user.$id);
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
 
       if (!can(profile, "tasks:edit.any")) {
         return deny(c, "tasks:edit.any");

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert";
 
-import { can, MemberPermissionProfile } from "../engine";
+import { can, getEffectivePermissions, MemberPermissionProfile } from "../engine";
 import { SYSTEM_ROLE_TEMPLATES } from "../catalog";
 
 test("Security Fix 2: Custom role named 'Owner' gets NO bypass", () => {
@@ -79,6 +79,15 @@ test("Security Fix 2: Custom role named 'Owner' gets NO bypass", () => {
     true,
     "Workspace owner (via isWorkspaceOwner) has full bypass"
   );
+
+  // getEffectivePermissions must serialize Owner capabilities cleanly over JSON (not an empty Proxy)
+  const serializedFake = JSON.parse(JSON.stringify(getEffectivePermissions(customRoleOwner)));
+  assert.strictEqual(serializedFake["workspace:delete"], undefined);
+  assert.strictEqual(serializedFake["tasks:view.all"], true);
+
+  const serializedRealOwner = JSON.parse(JSON.stringify(getEffectivePermissions(realSystemOwner)));
+  assert.strictEqual(serializedRealOwner["workspace:delete"], true);
+  assert.strictEqual(serializedRealOwner["college:batches.manage"], true);
 });
 
 test("Security Fix 3: consume_grant_use concurrency test with parallel calls", async () => {

@@ -2,7 +2,8 @@ import { Hono, Context } from "hono";
 import { z } from "zod";
 import { zValidator } from "@hono/zod-validator";
 
-import { sessionMiddleware } from "@/lib/session-middleware";
+import { verifyWorkspaceMemberId, withWorkspaceAuth } from "@/lib/auth-middleware";
+import { promoteAcademicTeamLead } from "@/lib/college/team-lead";
 import {
   DATABASE_ID,
   BATCHES_ID,
@@ -22,8 +23,6 @@ import {
   ROLES_ID,
 } from "@/config";
 import { ID, Query, getAdminDatabases, getSupabaseAdminClient } from "@/lib/supabase";
-import { can } from "@/lib/permissions/engine";
-import { getMemberPermissionProfile } from "@/lib/permissions/server";
 import { Task, TaskStatus } from "@/features/tasks/types";
 import {
   createBatchSchema,
@@ -126,172 +125,141 @@ async function resolveUsersMap(
   return map;
 }
 
+async function fetchGuideVerificationQueueItems({
+  workspaceId,
+  batchId,
+  userId,
+  memberId,
+  isHod,
+}: {
+  workspaceId: string;
+  batchId?: string;
+  userId: string;
+  memberId: string;
+  isHod: boolean;
+}): Promise<GuideTaskVerificationItem[]> {
+  const adminDatabases = getAdminDatabases("college:get-verification-queue");
+
+  let targetTeams: AcademicTeam[] = [];
+
+  if (isHod) {
+    let targetBatchIds: string[] = [];
+    if (batchId) {
+      targetBatchIds = [batchId];
+    } else {
+      const batchesDoc = await adminDatabases.listDocuments<Batch>(
+        DATABASE_ID,
+        BATCHES_ID,
+        [Query.equal("workspace_id", workspaceId)]
+      );
+      targetBatchIds = batchesDoc.documents.map((b) => b.id);
+    }
+
+    if (targetBatchIds.length > 0) {
+      const allTeams = await adminDatabases.listDocuments<AcademicTeam>(
+        DATABASE_ID,
+        ACADEMIC_TEAMS_ID,
+        [Query.contains("batch_id", targetBatchIds), Query.orderAsc("team_code")]
+      );
+      targetTeams = allTeams.documents;
+    }
+  } else {
+    const guideDoc = await adminDatabases.listDocuments<TeamGuide>(
+      DATABASE_ID,
+      TEAM_GUIDES_ID,
+      [Query.contains("guide_member_id", [memberId, userId])]
+    );
+
+    const teamIds = guideDoc.documents.map((g) => g.team_id);
+    if (teamIds.length > 0) {
+      const guideTeams = await adminDatabases.listDocuments<AcademicTeam>(
+        DATABASE_ID,
+        ACADEMIC_TEAMS_ID,
+        [Query.contains("id", teamIds)]
+      );
+      targetTeams = guideTeams.documents;
+    }
+  }
+
+  const projectIds = targetTeams.map((t) => t.project_id).filter(Boolean) as string[];
+  if (projectIds.length === 0) {
+    return [];
+  }
+
+  const teamByProjectId = new Map<string, AcademicTeam>();
+  for (const t of targetTeams) {
+    if (t.project_id) teamByProjectId.set(t.project_id, t);
+  }
+
+  const allTasksDoc = await adminDatabases.listDocuments<Task>(
+    DATABASE_ID,
+    TASKS_ID,
+    [Query.contains("projectId", projectIds)]
+  );
+
+  const pendingTasks = allTasksDoc.documents.filter(
+    (t) =>
+      t.status === TaskStatus.IN_REVIEW ||
+      t.verification_status === "PENDING_GUIDE_REVIEW" ||
+      (t as unknown as { review_status?: string }).review_status === "READY_FOR_REVIEW"
+  );
+
+  const assigneeIds = Array.from(new Set(pendingTasks.map((t) => t.assigneeId).filter(Boolean)));
+  const membersDoc = await adminDatabases.listDocuments<{ id: string; name?: string; email?: string }>(
+    DATABASE_ID,
+    MEMBERS_ID,
+    assigneeIds.length > 0 ? [Query.contains("id", assigneeIds)] : []
+  );
+
+  const memberNameMap = new Map<string, string>();
+  for (const m of membersDoc.documents) {
+    memberNameMap.set(m.id, m.name || m.email || "Student");
+  }
+
+  return pendingTasks.map((task) => {
+    const team = teamByProjectId.get(task.projectId);
+    const tAny = task as unknown as {
+      review_status?: string;
+      submission_notes?: string | null;
+      submission_file_url?: string | null;
+      submitted_for_review_at?: string | null;
+      reviewer_feedback?: string | null;
+    };
+
+    return {
+      id: task.$id || task.id,
+      name: task.name,
+      status: task.status,
+      verification_status: task.verification_status || "PENDING_GUIDE_REVIEW",
+      review_status:
+        (tAny.review_status as GuideTaskVerificationItem["review_status"]) ||
+        "READY_FOR_REVIEW",
+      submission_notes: tAny.submission_notes || null,
+      submission_file_url: tAny.submission_file_url || null,
+      submitted_for_review_at: tAny.submitted_for_review_at || null,
+      reviewer_feedback: tAny.reviewer_feedback || task.guide_feedback || null,
+      guide_feedback: task.guide_feedback || null,
+      verified_at: task.verified_at || null,
+      verified_by: task.verified_by || null,
+      due_date: task.dueDate,
+      team_id: team?.id || "",
+      team_code: team?.team_code || "GRP",
+      team_title: team?.title || "Academic Project",
+      assignee_name: memberNameMap.get(task.assigneeId) || "Student",
+    };
+  });
+}
+
 const app = new Hono()
   // ===========================================================================
-  // 0. True Role & Persona Resolution (Single Source of Truth)
+  // 0. True Role & Persona Resolution (Single Source of Truth via withWorkspaceAuth)
   // ===========================================================================
   .get(
     "/workspaces/:workspaceId/persona",
-    sessionMiddleware,
+    withWorkspaceAuth({ includeCollegePersona: true }),
     async (c) => {
-      const user = c.get("user");
-      const databases = c.get("databases");
-      const { workspaceId } = c.req.param();
-
-      const profile = await getMemberPermissionProfile(databases, workspaceId, user.$id);
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
-
-      const adminDatabases = getAdminDatabases("college:resolve-persona");
-      const memberId = profile.id;
-
-      // 1. Determine HOD status (Owner or Admin level <= 10)
-      const isHod =
-        profile.isWorkspaceOwner ||
-        profile.role.level <= 10 ||
-        profile.role.name?.toLowerCase().includes("owner") ||
-        profile.role.name?.toLowerCase().includes("admin") ||
-        profile.role.name?.toLowerCase().includes("hod") ||
-        profile.role.name?.toLowerCase().includes("coordinator");
-
-      // 2. Check if user is an assigned guide or holds faculty role
-      const guideDocs = await adminDatabases.listDocuments<TeamGuide>(
-        DATABASE_ID,
-        TEAM_GUIDES_ID,
-        [Query.contains("guide_member_id", [memberId, user.$id]), Query.limit(10)]
-      ).catch(() => ({ documents: [] as TeamGuide[], total: 0 }));
-
-      const isFacultyRole =
-        profile.role.level === 20 ||
-        profile.role.name?.toLowerCase().includes("faculty") ||
-        profile.role.name?.toLowerCase().includes("guide") ||
-        profile.role.name?.toLowerCase().includes("project manager");
-
-      const isGuide = !isHod && (guideDocs.total > 0 || isFacultyRole);
-
-      // 3. Check student team assignment (member vs lead)
-      let isTeamLead = false;
-      let isStudent = false;
-      let teamId: string | null = null;
-      let teamData: {
-        id: string;
-        teamCode: string;
-        title: string;
-        abstract?: string | null;
-        projectId?: string | null;
-        leadMemberId?: string | null;
-        guideName?: string;
-        guideUserId?: string | null;
-      } | null = null;
-
-      if (!isHod && !isGuide) {
-        // Query academic_team_members
-        const memberTeams = await adminDatabases.listDocuments<AcademicTeamMember>(
-          DATABASE_ID,
-          ACADEMIC_TEAM_MEMBERS_ID,
-          [Query.contains("member_id", [memberId, user.$id]), Query.limit(1)]
-        ).catch(() => ({ documents: [] as AcademicTeamMember[], total: 0 }));
-
-        if (memberTeams.total > 0) {
-          const atm = memberTeams.documents[0];
-          teamId = atm.team_id;
-          isTeamLead = atm.role === "LEAD";
-          isStudent = !isTeamLead;
-        } else {
-          // Check if lead_member_id in academic_teams
-          const leadTeams = await adminDatabases.listDocuments<AcademicTeam>(
-            DATABASE_ID,
-            ACADEMIC_TEAMS_ID,
-            [Query.contains("lead_member_id", [memberId, user.$id]), Query.limit(1)]
-          ).catch(() => ({ documents: [] as AcademicTeam[], total: 0 }));
-
-          if (leadTeams.total > 0) {
-            teamId = leadTeams.documents[0].id;
-            isTeamLead = true;
-            isStudent = false;
-          } else {
-            isStudent = true;
-          }
-        }
-
-        if (teamId) {
-          try {
-            const teamDoc = await adminDatabases.getDocument<AcademicTeam>(
-              DATABASE_ID,
-              ACADEMIC_TEAMS_ID,
-              teamId
-            );
-            const tgDoc = await adminDatabases.listDocuments<TeamGuide>(
-              DATABASE_ID,
-              TEAM_GUIDES_ID,
-              [Query.equal("team_id", teamId), Query.limit(1)]
-            ).catch(() => ({ documents: [] as TeamGuide[], total: 0 }));
-
-            let guideName = "Not Assigned";
-            let guideUserId: string | null = null;
-            if (tgDoc.total > 0) {
-              const gId = tgDoc.documents[0].guide_member_id;
-              const gMember = await adminDatabases.getDocument<{ name?: string; email?: string; userId?: string }>(
-                DATABASE_ID,
-                MEMBERS_ID,
-                gId
-              ).catch(() => null);
-              guideUserId = gMember?.userId || gId;
-              const resMap = await resolveUsersMap(gMember ? [gMember as { id: string; userId: string; name?: string; email?: string }] : [], [guideUserId]);
-              guideName = resMap.get(guideUserId)?.name || resMap.get(gId)?.name || "Faculty Guide";
-            }
-
-            if (teamDoc.lead_member_id) {
-              isTeamLead = teamDoc.lead_member_id === memberId || teamDoc.lead_member_id === user.$id;
-              isStudent = !isTeamLead;
-            }
-
-            teamData = {
-              id: teamDoc.id,
-              teamCode: teamDoc.team_code,
-              title: teamDoc.title,
-              abstract: teamDoc.abstract,
-              projectId: teamDoc.project_id,
-              leadMemberId: teamDoc.lead_member_id,
-              guideName,
-              guideUserId,
-            };
-          } catch {
-            // fallback if team record lookup fails
-          }
-        }
-      }
-
-      // Persona Resolution & Strict Display Badges (zero Jira terminology)
-      let persona: "HOD" | "FACULTY_GUIDE" | "TEAM_LEAD" | "STUDENT";
-      let badgeLabel: "HOD / Coordinator" | "Faculty Guide" | "Team Lead" | "Student";
-
-      if (isHod) {
-        persona = "HOD";
-        badgeLabel = "HOD / Coordinator";
-      } else if (isGuide) {
-        persona = "FACULTY_GUIDE";
-        badgeLabel = "Faculty Guide";
-      } else if (isTeamLead) {
-        persona = "TEAM_LEAD";
-        badgeLabel = "Team Lead";
-      } else {
-        persona = "STUDENT";
-        badgeLabel = "Student";
-      }
-
-      return c.json({
-        data: {
-          persona,
-          badgeLabel,
-          isHod,
-          isGuide,
-          isTeamLead,
-          isStudent,
-          teamId,
-          team: teamData,
-          guidedTeamsCount: guideDocs.total,
-        },
-      });
+      const collegePersona = c.get("collegePersona");
+      return c.json({ data: collegePersona });
     }
   )
   // ===========================================================================
@@ -299,15 +267,9 @@ const app = new Hono()
   // ===========================================================================
   .get(
     "/workspaces/:workspaceId/batches",
-    sessionMiddleware,
+    withWorkspaceAuth(),
     async (c) => {
-      const user = c.get("user");
-      const databases = c.get("databases");
-      const { workspaceId } = c.req.param();
-
-      const profile = await getMemberPermissionProfile(databases, workspaceId, user.$id);
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
-
+      const workspaceId = c.get("workspaceId");
       const adminDatabases = getAdminDatabases("college:list-batches");
 
       try {
@@ -360,20 +322,11 @@ const app = new Hono()
 
   .post(
     "/workspaces/:workspaceId/batches",
-    sessionMiddleware,
+    withWorkspaceAuth({ permission: "college:batches.manage" }),
     zValidator("json", createBatchSchema),
     async (c) => {
-      const user = c.get("user");
-      const databases = c.get("databases");
-      const { workspaceId } = c.req.param();
+      const workspaceId = c.get("workspaceId");
       const { name, department, academicYear } = c.req.valid("json");
-
-      const profile = await getMemberPermissionProfile(databases, workspaceId, user.$id);
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
-
-      if (!can(profile, "college:batches.manage")) {
-        return deny(c, "college:batches.manage");
-      }
 
       const adminDatabases = getAdminDatabases("college:create-batch");
 
@@ -402,7 +355,7 @@ const app = new Hono()
   // ===========================================================================
   .get(
     "/batches/:batchId/teams",
-    sessionMiddleware,
+    withWorkspaceAuth({ resource: "batch" }),
     async (c) => {
       const { batchId } = c.req.param();
       const adminDatabases = getAdminDatabases("college:list-teams");
@@ -500,30 +453,19 @@ const app = new Hono()
 
   .post(
     "/batches/:batchId/teams",
-    sessionMiddleware,
+    withWorkspaceAuth({ resource: "batch" }),
     zValidator("json", createAcademicTeamSchema),
     async (c) => {
       const user = c.get("user");
-      const databases = c.get("databases");
       const { batchId } = c.req.param();
       const { teamCode, title, abstract, leadMemberId, memberIds, guideMemberId } =
         c.req.valid("json");
+      const batch = c.get("resolvedResource") as Batch;
+      const profile = c.get("permissionProfile");
+      const permissions = c.get("permissions");
+      const member = c.get("member");
 
       const adminDatabases = getAdminDatabases("college:create-team");
-
-      const batch = await adminDatabases.getDocument<Batch>(
-        DATABASE_ID,
-        BATCHES_ID,
-        batchId
-      );
-      if (!batch) return c.json({ error: "Batch not found" }, 404);
-
-      const profile = await getMemberPermissionProfile(
-        databases,
-        batch.workspace_id,
-        user.$id
-      );
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
 
       const isGuideOrManager =
         profile.role.name?.toLowerCase().includes("project manager") ||
@@ -531,8 +473,8 @@ const app = new Hono()
         profile.role.name?.toLowerCase().includes("guide") ||
         profile.role.level <= 20 ||
         profile.isWorkspaceOwner ||
-        can(profile, "college:teams.create") ||
-        can(profile, "college:teams.manage");
+        permissions.can("college:teams.create") ||
+        permissions.can("college:teams.manage");
 
       if (!isGuideOrManager) {
         return deny(c, "college:teams.create");
@@ -557,7 +499,31 @@ const app = new Hono()
       }
 
       const teamId = ID.unique();
-      const targetGuideId = guideMemberId || profile.id;
+      let targetGuideId = member.id;
+      if (guideMemberId) {
+        const validGuide = await verifyWorkspaceMemberId(
+          adminDatabases,
+          batch.workspace_id,
+          guideMemberId
+        );
+        if (!validGuide) {
+          return c.json({ error: "Invalid guideMemberId: must belong to workspace members" }, 400);
+        }
+        targetGuideId = validGuide.$id || validGuide.id;
+      }
+
+      let resolvedLeadId = targetGuideId || profile.id;
+      if (leadMemberId) {
+        const validLead = await verifyWorkspaceMemberId(
+          adminDatabases,
+          batch.workspace_id,
+          leadMemberId
+        );
+        if (!validLead) {
+          return c.json({ error: "Invalid leadMemberId: must belong to workspace members" }, 400);
+        }
+        resolvedLeadId = validLead.$id || validLead.id;
+      }
 
       // Auto-create backing Jira project for this academic team
       let projectId: string | null = null;
@@ -590,7 +556,7 @@ const app = new Hono()
             team_code: teamCode,
             title,
             abstract: abstract || null,
-            lead_member_id: leadMemberId || targetGuideId || profile.id,
+            lead_member_id: resolvedLeadId,
             created_at: new Date().toISOString(),
             updated_at: new Date().toISOString(),
           }
@@ -755,39 +721,13 @@ const app = new Hono()
 
   .post(
     "/teams/:teamId/assign-guide",
-    sessionMiddleware,
+    withWorkspaceAuth({ resource: "team", permission: "college:guides.assign" }),
     zValidator("json", assignGuideSchema),
     async (c) => {
-      const user = c.get("user");
-      const databases = c.get("databases");
       const { teamId } = c.req.param();
       const { guideMemberId } = c.req.valid("json");
 
       const adminDatabases = getAdminDatabases("college:assign-guide");
-
-      const team = await adminDatabases.getDocument<AcademicTeam>(
-        DATABASE_ID,
-        ACADEMIC_TEAMS_ID,
-        teamId
-      );
-      if (!team) return c.json({ error: "Team not found" }, 404);
-
-      const batch = await adminDatabases.getDocument<Batch>(
-        DATABASE_ID,
-        BATCHES_ID,
-        team.batch_id
-      );
-
-      const profile = await getMemberPermissionProfile(
-        databases,
-        batch.workspace_id,
-        user.$id
-      );
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
-
-      if (!can(profile, "college:guides.assign")) {
-        return deny(c, "college:guides.assign");
-      }
 
       // Check existing guide
       const existing = await adminDatabases.listDocuments<TeamGuide>(
@@ -821,37 +761,20 @@ const app = new Hono()
   // ===========================================================================
   .patch(
     "/teams/:teamId/members/:memberId/role",
-    sessionMiddleware,
+    withWorkspaceAuth({ resource: "team" }),
     zValidator("json", z.object({ role: z.enum(["LEAD", "MEMBER"]) })),
     async (c) => {
       try {
         const user = c.get("user");
-        const databases = c.get("databases");
         const { teamId, memberId } = c.req.param();
         const { role } = c.req.valid("json");
+        const { team } = c.get("resolvedResource") as { team: AcademicTeam; batch: Batch };
+        const actorMember = c.get("member");
+        const profile = c.get("permissionProfile");
+        const permissions = c.get("permissions");
 
         const adminDatabases = getAdminDatabases("college:update-member-role");
         const supabaseAdmin = getSupabaseAdminClient();
-
-        const team = await adminDatabases.getDocument<AcademicTeam>(
-          DATABASE_ID,
-          ACADEMIC_TEAMS_ID,
-          teamId
-        );
-        if (!team) return c.json({ error: "Team not found" }, 404);
-
-        const batch = await adminDatabases.getDocument<Batch>(
-          DATABASE_ID,
-          BATCHES_ID,
-          team.batch_id
-        );
-
-        const profile = await getMemberPermissionProfile(
-          databases,
-          batch.workspace_id,
-          user.$id
-        );
-        if (!profile) return c.json({ error: "Unauthorized" }, 401);
 
         // Check if user is the assigned guide or has admin management rights
         const guidesDoc = await adminDatabases.listDocuments<TeamGuide>(
@@ -860,15 +783,15 @@ const app = new Hono()
           [Query.equal("team_id", teamId)]
         );
         const isAssignedGuide = guidesDoc.documents.some(
-          (g) => g.guide_member_id === profile.id || g.guide_member_id === user.$id
+          (g) => g.guide_member_id === actorMember.id || g.guide_member_id === user.$id
         );
         const canManage =
           isAssignedGuide ||
           profile.role.level <= 20 ||
           profile.role.name?.toLowerCase().includes("guide") ||
           profile.role.name?.toLowerCase().includes("project manager") ||
-          can(profile, "college:teams.manage_members") ||
-          can(profile, "college:groups.manage") ||
+          permissions.can("college:teams.manage_members") ||
+          permissions.can("college:groups.manage") ||
           profile.isWorkspaceOwner;
 
         if (!canManage) {
@@ -876,13 +799,6 @@ const app = new Hono()
         }
 
         if (role === "LEAD") {
-          // 1. Demote any current leads in this team
-          await supabaseAdmin
-            .from("academic_team_members")
-            .update({ role: "MEMBER", updated_at: new Date().toISOString() })
-            .eq("team_id", teamId);
-
-          // 2. Resolve member and upsert as LEAD
           const { data: existingMember } = await supabaseAdmin
             .from("academic_team_members")
             .select("id, member_id")
@@ -891,28 +807,18 @@ const app = new Hono()
             .limit(1)
             .maybeSingle();
 
-          const actualMemberId = existingMember?.member_id || memberId;
+          const candidateMemberId = existingMember?.member_id || memberId;
+          const validMember = await verifyWorkspaceMemberId(
+            adminDatabases,
+            c.get("workspaceId"),
+            candidateMemberId
+          );
+          if (!validMember) {
+            return c.json({ error: "Invalid memberId: must belong to workspace members" }, 400);
+          }
+          const actualMemberId = validMember.$id || validMember.id;
 
-          await supabaseAdmin
-            .from("academic_team_members")
-            .upsert(
-              {
-                team_id: teamId,
-                member_id: actualMemberId,
-                role: "LEAD",
-                updated_at: new Date().toISOString(),
-              },
-              { onConflict: "team_id,member_id" }
-            );
-
-          // 3. Update academic_teams lead_member_id
-          await supabaseAdmin
-            .from("academic_teams")
-            .update({
-              lead_member_id: actualMemberId,
-              updated_at: new Date().toISOString(),
-            })
-            .eq("id", teamId);
+          await promoteAcademicTeamLead({ teamId, memberId: actualMemberId });
 
           return c.json({ data: { teamId, memberId: actualMemberId, role: "LEAD" } });
         } else {
@@ -955,35 +861,18 @@ const app = new Hono()
 
   .post(
     "/teams/:teamId/promote-lead",
-    sessionMiddleware,
+    withWorkspaceAuth({ resource: "team" }),
     zValidator("json", z.object({ studentMemberId: z.string() })),
     async (c) => {
       const user = c.get("user");
-      const databases = c.get("databases");
       const { teamId } = c.req.param();
       const { studentMemberId } = c.req.valid("json");
+      const { batch } = c.get("resolvedResource") as { team: AcademicTeam; batch: Batch };
+      const actorMember = c.get("member");
+      const profile = c.get("permissionProfile");
+      const permissions = c.get("permissions");
 
       const adminDatabases = getAdminDatabases("college:promote-team-lead");
-
-      const team = await adminDatabases.getDocument<AcademicTeam>(
-        DATABASE_ID,
-        ACADEMIC_TEAMS_ID,
-        teamId
-      );
-      if (!team) return c.json({ error: "Team not found" }, 404);
-
-      const batch = await adminDatabases.getDocument<Batch>(
-        DATABASE_ID,
-        BATCHES_ID,
-        team.batch_id
-      );
-
-      const profile = await getMemberPermissionProfile(
-        databases,
-        batch.workspace_id,
-        user.$id
-      );
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
 
       const guidesDoc = await adminDatabases.listDocuments<TeamGuide>(
         DATABASE_ID,
@@ -991,63 +880,31 @@ const app = new Hono()
         [Query.equal("team_id", teamId)]
       );
       const isAssignedGuide = guidesDoc.documents.some(
-        (g) => g.guide_member_id === profile.id || g.guide_member_id === user.$id
+        (g) => g.guide_member_id === actorMember.id || g.guide_member_id === user.$id
       );
       const canManage =
         isAssignedGuide ||
-        can(profile, "college:teams.manage_members") ||
-        can(profile, "college:groups.manage") ||
+        permissions.can("college:teams.manage_members") ||
+        permissions.can("college:groups.manage") ||
         profile.isWorkspaceOwner;
 
       if (!canManage) {
         return c.json({ error: "Only the assigned Faculty Guide or HOD can assign team lead" }, 403);
       }
 
-      // Demote existing lead in this team
-      const currentLeads = await adminDatabases.listDocuments<AcademicTeamMember>(
-        DATABASE_ID,
-        ACADEMIC_TEAM_MEMBERS_ID,
-        [Query.equal("team_id", teamId), Query.equal("role", "LEAD")]
+      const validLead = await verifyWorkspaceMemberId(
+        adminDatabases,
+        batch.workspace_id,
+        studentMemberId
       );
-      for (const l of currentLeads.documents) {
-        const lId = l.id || (l as unknown as { $id?: string }).$id;
-        if (lId) {
-          await adminDatabases.updateDocument(DATABASE_ID, ACADEMIC_TEAM_MEMBERS_ID, lId, {
-            role: "MEMBER",
-          });
-        }
+      if (!validLead) {
+        return c.json({ error: "Invalid studentMemberId: must belong to workspace members" }, 400);
       }
+      const targetStudentMemberId = validLead.$id || validLead.id;
 
-      // Promote target member
-      const targetMembers = await adminDatabases.listDocuments<AcademicTeamMember>(
-        DATABASE_ID,
-        ACADEMIC_TEAM_MEMBERS_ID,
-        [Query.equal("team_id", teamId), Query.equal("member_id", studentMemberId)]
-      );
-      if (targetMembers.documents.length > 0) {
-        const mId = targetMembers.documents[0].id || (targetMembers.documents[0] as unknown as { $id?: string }).$id;
-        if (mId) {
-          await adminDatabases.updateDocument(DATABASE_ID, ACADEMIC_TEAM_MEMBERS_ID, mId, {
-            role: "LEAD",
-          });
-        }
-      } else {
-        await adminDatabases.createDocument(
-          DATABASE_ID,
-          ACADEMIC_TEAM_MEMBERS_ID,
-          ID.unique(),
-          {
-            team_id: teamId,
-            member_id: studentMemberId,
-            role: "LEAD",
-            joined_at: new Date().toISOString(),
-          }
-        );
-      }
-
-      await adminDatabases.updateDocument(DATABASE_ID, ACADEMIC_TEAMS_ID, teamId, {
-        lead_member_id: studentMemberId,
-        updated_at: new Date().toISOString(),
+      await promoteAcademicTeamLead({
+        teamId,
+        memberId: targetStudentMemberId,
       });
 
       // Update workspace member roleId if Team Lead role exists
@@ -1081,33 +938,16 @@ const app = new Hono()
 
   .delete(
     "/teams/:teamId/members/:memberId",
-    sessionMiddleware,
+    withWorkspaceAuth({ resource: "team" }),
     async (c) => {
       const user = c.get("user");
-      const databases = c.get("databases");
       const { teamId, memberId } = c.req.param();
+      const { team } = c.get("resolvedResource") as { team: AcademicTeam; batch: Batch };
+      const actorMember = c.get("member");
+      const profile = c.get("permissionProfile");
+      const permissions = c.get("permissions");
 
       const adminDatabases = getAdminDatabases("college:remove-team-member");
-
-      const team = await adminDatabases.getDocument<AcademicTeam>(
-        DATABASE_ID,
-        ACADEMIC_TEAMS_ID,
-        teamId
-      );
-      if (!team) return c.json({ error: "Team not found" }, 404);
-
-      const batch = await adminDatabases.getDocument<Batch>(
-        DATABASE_ID,
-        BATCHES_ID,
-        team.batch_id
-      );
-
-      const profile = await getMemberPermissionProfile(
-        databases,
-        batch.workspace_id,
-        user.$id
-      );
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
 
       const guidesDoc = await adminDatabases.listDocuments<TeamGuide>(
         DATABASE_ID,
@@ -1115,12 +955,12 @@ const app = new Hono()
         [Query.equal("team_id", teamId)]
       );
       const isAssignedGuide = guidesDoc.documents.some(
-        (g) => g.guide_member_id === profile.id || g.guide_member_id === user.$id
+        (g) => g.guide_member_id === actorMember.id || g.guide_member_id === user.$id
       );
       const canManage =
         isAssignedGuide ||
-        can(profile, "college:teams.manage_members") ||
-        can(profile, "college:groups.manage") ||
+        permissions.can("college:teams.manage_members") ||
+        permissions.can("college:groups.manage") ||
         profile.isWorkspaceOwner;
 
       if (!canManage) {
@@ -1156,9 +996,10 @@ const app = new Hono()
   // ===========================================================================
   .get(
     "/batches/:batchId/milestones",
-    sessionMiddleware,
+    withWorkspaceAuth({ resource: "batch" }),
     async (c) => {
       const user = c.get("user");
+      const member = c.get("member");
       const { batchId } = c.req.param();
       const adminDatabases = getAdminDatabases("college:list-milestones");
 
@@ -1169,11 +1010,11 @@ const app = new Hono()
           [Query.equal("batch_id", batchId), Query.orderAsc("order_index")]
         );
 
-        // Find user's student team in this batch (if any)
+        // Find user's student team in this batch (by public.members.id TEXT)
         const myTeams = await adminDatabases.listDocuments<AcademicTeamMember>(
           DATABASE_ID,
           ACADEMIC_TEAM_MEMBERS_ID,
-          [Query.equal("member_id", user.$id)]
+          [Query.contains("member_id", [member.id, user.$id])]
         );
         const myTeamIds = myTeams.documents.map((m) => m.team_id);
 
@@ -1240,31 +1081,20 @@ const app = new Hono()
   // ===========================================================================
   .get(
     "/batches/:batchId/hod-milestone-overview",
-    sessionMiddleware,
+    withWorkspaceAuth({ resource: "batch" }),
     async (c) => {
-      const user = c.get("user");
-      const databases = c.get("databases");
       const { batchId } = c.req.param();
+      const batch = c.get("resolvedResource") as Batch;
+      const profile = c.get("permissionProfile");
+      const permissions = c.get("permissions");
+      const collegePersona = c.get("collegePersona");
 
       const adminDatabases = getAdminDatabases("college:hod-milestone-overview");
 
-      const batch = await adminDatabases.getDocument<Batch>(
-        DATABASE_ID,
-        BATCHES_ID,
-        batchId
-      );
-      if (!batch) return c.json({ error: "Batch not found" }, 404);
-
-      const profile = await getMemberPermissionProfile(
-        databases,
-        batch.workspace_id,
-        user.$id
-      );
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
-
       const isHod =
+        Boolean(collegePersona?.isHod) ||
         (profile.role?.level !== undefined && profile.role.level <= 10) ||
-        can(profile, "college:batches.manage") ||
+        permissions.can("college:batches.manage") ||
         profile.isWorkspaceOwner;
       if (!isHod) {
         return c.json(
@@ -1488,29 +1318,22 @@ const app = new Hono()
   // ===========================================================================
   .get(
     "/batches/:batchId/guide-submissions",
-    sessionMiddleware,
+    withWorkspaceAuth({ resource: "batch" }),
     async (c) => {
       const user = c.get("user");
-      const databases = c.get("databases");
       const { batchId } = c.req.param();
+      const member = c.get("member");
+      const profile = c.get("permissionProfile");
+      const permissions = c.get("permissions");
+      const collegePersona = c.get("collegePersona");
 
       const adminDatabases = getAdminDatabases("college:guide-submissions");
 
-      const batch = await adminDatabases.getDocument<Batch>(
-        DATABASE_ID,
-        BATCHES_ID,
-        batchId
-      );
-      if (!batch) return c.json({ error: "Batch not found" }, 404);
-
-      const profile = await getMemberPermissionProfile(
-        databases,
-        batch.workspace_id,
-        user.$id
-      );
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
-
-      const isHod = (profile.role?.level !== undefined && profile.role.level <= 10) || can(profile, "college:batches.manage") || profile.isWorkspaceOwner;
+      const isHod =
+        Boolean(collegePersona?.isHod) ||
+        (profile.role?.level !== undefined && profile.role.level <= 10) ||
+        permissions.can("college:batches.manage") ||
+        profile.isWorkspaceOwner;
 
       let targetTeamIds: string[] = [];
       if (isHod) {
@@ -1521,13 +1344,7 @@ const app = new Hono()
         );
         targetTeamIds = allTeams.documents.map((t) => t.id);
       } else {
-        const currentMemberDocs = await adminDatabases.listDocuments<{ id: string; userId: string }>(
-          DATABASE_ID,
-          MEMBERS_ID,
-          [Query.equal("workspaceId", batch.workspace_id), Query.equal("userId", user.$id)]
-        );
-        const memberIds = currentMemberDocs.documents.map((m) => m.id);
-        const guideIdentifiers = Array.from(new Set([profile.id, user.$id, ...memberIds]));
+        const guideIdentifiers = Array.from(new Set([member.id, user.$id]));
 
         const guideDoc = await adminDatabases.listDocuments<TeamGuide>(
           DATABASE_ID,
@@ -1696,7 +1513,7 @@ const app = new Hono()
   // ===========================================================================
   .get(
     "/workspaces/:workspaceId/guide-submissions",
-    sessionMiddleware,
+    withWorkspaceAuth(),
     zValidator(
       "query",
       z.object({
@@ -1705,30 +1522,20 @@ const app = new Hono()
     ),
     async (c) => {
       const user = c.get("user");
-      const databases = c.get("databases");
-      const { workspaceId } = c.req.param();
+      const workspaceId = c.get("workspaceId");
+      const member = c.get("member");
+      const profile = c.get("permissionProfile");
+      const permissions = c.get("permissions");
+      const collegePersona = c.get("collegePersona");
       const { batchId } = c.req.valid("query");
 
       const adminDatabases = getAdminDatabases("college:workspace-guide-submissions");
-
-      const profile = await getMemberPermissionProfile(
-        databases,
-        workspaceId,
-        user.$id
-      );
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
-
-      const currentMemberDocs = await adminDatabases.listDocuments<{ id: string; userId: string }>(
-        DATABASE_ID,
-        MEMBERS_ID,
-        [Query.equal("workspaceId", workspaceId), Query.equal("userId", user.$id)]
-      );
-      const memberIds = currentMemberDocs.documents.map((m) => m.id);
-      const guideIdentifiers = Array.from(new Set([profile.id, user.$id, ...memberIds]));
+      const guideIdentifiers = Array.from(new Set([member.id, user.$id]));
 
       const isHod =
+        Boolean(collegePersona?.isHod) ||
         (profile.role?.level !== undefined && profile.role.level <= 10) ||
-        can(profile, "college:batches.manage") ||
+        permissions.can("college:batches.manage") ||
         profile.isWorkspaceOwner;
 
       let relevantBatchIds: string[] = [];
@@ -1923,24 +1730,12 @@ const app = new Hono()
   // ===========================================================================
   .get(
     "/teams/:teamId/milestones",
-    sessionMiddleware,
+    withWorkspaceAuth({ resource: "team" }),
     async (c) => {
       const { teamId } = c.req.param();
+      const { team, batch } = c.get("resolvedResource") as { team: AcademicTeam; batch: Batch };
 
       const adminDatabases = getAdminDatabases("college:team-milestones");
-
-      const team = await adminDatabases.getDocument<AcademicTeam>(
-        DATABASE_ID,
-        ACADEMIC_TEAMS_ID,
-        teamId
-      );
-      if (!team) return c.json({ error: "Team not found" }, 404);
-
-      const batch = await adminDatabases.getDocument<Batch>(
-        DATABASE_ID,
-        BATCHES_ID,
-        team.batch_id
-      );
 
       const milestonesDoc = await adminDatabases.listDocuments<Milestone>(
         DATABASE_ID,
@@ -2089,34 +1884,14 @@ const app = new Hono()
 
   .post(
     "/batches/:batchId/milestones",
-    sessionMiddleware,
+    withWorkspaceAuth({ resource: "batch", permission: "college:milestones.manage" }),
     zValidator("json", createMilestoneSchema),
     async (c) => {
-      const user = c.get("user");
-      const databases = c.get("databases");
       const { batchId } = c.req.param();
       const { title, description, dueDate, orderIndex, maxMarks, criteria } =
         c.req.valid("json");
 
       const adminDatabases = getAdminDatabases("college:create-milestone");
-
-      const batch = await adminDatabases.getDocument<Batch>(
-        DATABASE_ID,
-        BATCHES_ID,
-        batchId
-      );
-      if (!batch) return c.json({ error: "Batch not found" }, 404);
-
-      const profile = await getMemberPermissionProfile(
-        databases,
-        batch.workspace_id,
-        user.$id
-      );
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
-
-      if (!can(profile, "college:milestones.manage")) {
-        return deny(c, "college:milestones.manage");
-      }
 
       const milestoneId = ID.unique();
       const newMilestone = await adminDatabases.createDocument<Milestone>(
@@ -2177,39 +1952,14 @@ const app = new Hono()
   // ===========================================================================
   .post(
     "/milestones/:milestoneId/submit",
-    sessionMiddleware,
+    withWorkspaceAuth({ resource: "milestone", permission: "college:submissions.submit" }),
     zValidator("json", createSubmissionSchema),
     async (c) => {
       const user = c.get("user");
-      const databases = c.get("databases");
       const { milestoneId } = c.req.param();
       const { teamId, notes, fileUrl } = c.req.valid("json");
 
       const adminDatabases = getAdminDatabases("college:submit-milestone");
-
-      const milestone = await adminDatabases.getDocument<Milestone>(
-        DATABASE_ID,
-        MILESTONES_ID,
-        milestoneId
-      );
-      if (!milestone) return c.json({ error: "Milestone not found" }, 404);
-
-      const batch = await adminDatabases.getDocument<Batch>(
-        DATABASE_ID,
-        BATCHES_ID,
-        milestone.batch_id
-      );
-
-      const profile = await getMemberPermissionProfile(
-        databases,
-        batch.workspace_id,
-        user.$id
-      );
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
-
-      if (!can(profile, "college:submissions.submit")) {
-        return deny(c, "college:submissions.submit");
-      }
 
       // Check current version
       const pastSubs = await adminDatabases.listDocuments<Submission>(
@@ -2248,17 +1998,11 @@ const app = new Hono()
 
   .get(
     "/submissions/:submissionId/rubrics",
-    sessionMiddleware,
+    withWorkspaceAuth({ resource: "submission" }),
     async (c) => {
       const { submissionId } = c.req.param();
+      const { submission } = c.get("resolvedResource") as { submission: Submission };
       const adminDatabases = getAdminDatabases("college:get-submission-rubrics");
-
-      const submission = await adminDatabases.getDocument<Submission>(
-        DATABASE_ID,
-        SUBMISSIONS_ID,
-        submissionId
-      );
-      if (!submission) return c.json({ error: "Submission not found" }, 404);
 
       const rubrics = await adminDatabases.listDocuments<Rubric>(
         DATABASE_ID,
@@ -2306,44 +2050,14 @@ const app = new Hono()
 
   .post(
     "/submissions/:submissionId/grade",
-    sessionMiddleware,
+    withWorkspaceAuth({ resource: "submission", permission: "college:evaluations.grade" }),
     zValidator("json", gradeSubmissionSchema),
     async (c) => {
       const user = c.get("user");
-      const databases = c.get("databases");
       const { submissionId } = c.req.param();
       const { grades, status } = c.req.valid("json");
 
       const adminDatabases = getAdminDatabases("college:grade-submission");
-
-      const submission = await adminDatabases.getDocument<Submission>(
-        DATABASE_ID,
-        SUBMISSIONS_ID,
-        submissionId
-      );
-      if (!submission) return c.json({ error: "Submission not found" }, 404);
-
-      const milestone = await adminDatabases.getDocument<Milestone>(
-        DATABASE_ID,
-        MILESTONES_ID,
-        submission.milestone_id
-      );
-      const batch = await adminDatabases.getDocument<Batch>(
-        DATABASE_ID,
-        BATCHES_ID,
-        milestone.batch_id
-      );
-
-      const profile = await getMemberPermissionProfile(
-        databases,
-        batch.workspace_id,
-        user.$id
-      );
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
-
-      if (!can(profile, "college:evaluations.grade")) {
-        return deny(c, "college:evaluations.grade");
-      }
 
       // Record grades
       for (const grade of grades) {
@@ -2403,31 +2117,12 @@ const app = new Hono()
   // ===========================================================================
   .get(
     "/batches/:batchId/export-sheet",
-    sessionMiddleware,
+    withWorkspaceAuth({ resource: "batch", permission: "college:reports.export" }),
     async (c) => {
-      const user = c.get("user");
-      const databases = c.get("databases");
       const { batchId } = c.req.param();
+      const batch = c.get("resolvedResource") as Batch;
 
       const adminDatabases = getAdminDatabases("college:export-sheet");
-
-      const batch = await adminDatabases.getDocument<Batch>(
-        DATABASE_ID,
-        BATCHES_ID,
-        batchId
-      );
-      if (!batch) return c.json({ error: "Batch not found" }, 404);
-
-      const profile = await getMemberPermissionProfile(
-        databases,
-        batch.workspace_id,
-        user.$id
-      );
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
-
-      if (!can(profile, "college:reports.export")) {
-        return deny(c, "college:reports.export");
-      }
 
       const teams = await adminDatabases.listDocuments<AcademicTeam>(
         DATABASE_ID,
@@ -2511,26 +2206,12 @@ const app = new Hono()
   // ===========================================================================
   .get(
     "/batches/:batchId/overview",
-    sessionMiddleware,
+    withWorkspaceAuth({ resource: "batch" }),
     async (c) => {
-      const user = c.get("user");
-      const databases = c.get("databases");
       const { batchId } = c.req.param();
+      const batch = c.get("resolvedResource") as Batch;
 
       const adminDatabases = getAdminDatabases("college:get-batch-overview");
-
-      const batch = await adminDatabases
-        .getDocument<Batch>(DATABASE_ID, BATCHES_ID, batchId)
-        .catch(() => null);
-
-      if (!batch) return c.json({ error: "Batch not found" }, 404);
-
-      const profile = await getMemberPermissionProfile(
-        databases,
-        batch.workspace_id,
-        user.$id
-      );
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
 
       // Try RPC first for optimal performance
       try {
@@ -2646,36 +2327,24 @@ const app = new Hono()
   // ===========================================================================
   .get(
     "/guide/my-groups",
-    sessionMiddleware,
     zValidator(
       "query",
       z.object({
         workspaceId: z.string().trim().min(1),
       })
     ),
+    withWorkspaceAuth(),
     async (c) => {
       const user = c.get("user");
-      const { workspaceId } = c.req.valid("query");
+      const member = c.get("member");
 
       const adminDatabases = getAdminDatabases("college:get-guide-groups");
-
-      // Find guide's membership ID in workspace
-      const currentMemberDoc = await adminDatabases.listDocuments<{ id: string; userId: string }>(
-        DATABASE_ID,
-        MEMBERS_ID,
-        [Query.equal("workspaceId", workspaceId), Query.equal("userId", user.$id)]
-      );
-
-      const memberId = currentMemberDoc.documents[0]?.id;
-      if (!memberId) {
-        return c.json({ data: [] });
-      }
 
       // Find teams assigned to this guide
       const guideTeamsDoc = await adminDatabases.listDocuments<TeamGuide>(
         DATABASE_ID,
         TEAM_GUIDES_ID,
-        [Query.contains("guide_member_id", [memberId, user.$id])]
+        [Query.contains("guide_member_id", [member.id, user.$id])]
       );
 
       const teamIds = guideTeamsDoc.documents.map((g) => g.team_id);
@@ -2698,43 +2367,25 @@ const app = new Hono()
   // ===========================================================================
   .get(
     "/guide/dashboard",
-    sessionMiddleware,
     zValidator(
       "query",
       z.object({
         workspaceId: z.string().trim().min(1),
       })
     ),
+    withWorkspaceAuth(),
     async (c) => {
       const user = c.get("user");
-      const { workspaceId } = c.req.valid("query");
+      const workspaceId = c.get("workspaceId");
+      const member = c.get("member");
 
       const adminDatabases = getAdminDatabases("college:get-guide-dashboard");
-
-      // Find guide's membership ID in workspace
-      const currentMemberDoc = await adminDatabases.listDocuments<{ id: string; userId: string }>(
-        DATABASE_ID,
-        MEMBERS_ID,
-        [Query.equal("workspaceId", workspaceId), Query.equal("userId", user.$id)]
-      );
-
-      const memberId = currentMemberDoc.documents[0]?.id;
-      if (!memberId) {
-        return c.json({
-          data: {
-            groups: [],
-            totalStudents: 0,
-            totalPendingReviews: 0,
-            batches: [],
-          },
-        });
-      }
 
       // Find teams assigned to this guide
       const guideTeamsDoc = await adminDatabases.listDocuments<TeamGuide>(
         DATABASE_ID,
         TEAM_GUIDES_ID,
-        [Query.contains("guide_member_id", [memberId, user.$id])]
+        [Query.contains("guide_member_id", [member.id, user.$id])]
       );
 
       const teamIds = guideTeamsDoc.documents.map((g) => g.team_id);
@@ -2933,16 +2584,11 @@ const app = new Hono()
   // ===========================================================================
   .get(
     "/batches/:batchId/hod-overview",
-    sessionMiddleware,
+    withWorkspaceAuth({ resource: "batch" }),
     async (c) => {
       const { batchId } = c.req.param();
+      const batch = c.get("resolvedResource") as Batch;
       const adminDatabases = getAdminDatabases("college:get-hod-overview");
-
-      const batch = await adminDatabases
-        .getDocument<Batch>(DATABASE_ID, BATCHES_ID, batchId)
-        .catch(() => null);
-
-      if (!batch) return c.json({ error: "Batch not found" }, 404);
 
       // In-memory aggregation of all groups across this batch
       try {
@@ -3053,7 +2699,6 @@ const app = new Hono()
   // ===========================================================================
   .get(
     "/guide/pending-tasks",
-    sessionMiddleware,
     zValidator(
       "query",
       z.object({
@@ -3061,119 +2706,27 @@ const app = new Hono()
         batchId: z.string().optional(),
       })
     ),
+    withWorkspaceAuth(),
     async (c) => {
       const user = c.get("user");
-      const databases = c.get("databases");
-      const { workspaceId, batchId } = c.req.valid("query");
+      const workspaceId = c.get("workspaceId");
+      const member = c.get("member");
+      const profile = c.get("permissionProfile");
+      const permissions = c.get("permissions");
+      const collegePersona = c.get("collegePersona");
+      const { batchId } = c.req.valid("query");
 
-      const profile = await getMemberPermissionProfile(databases, workspaceId, user.$id);
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
+      const isHod =
+        Boolean(collegePersona?.isHod) ||
+        (profile.role?.level !== undefined && profile.role.level <= 10) ||
+        permissions.can("college:batches.manage");
 
-      const isHod = (profile.role?.level !== undefined && profile.role.level <= 10) || can(profile, "college:batches.manage");
-      const adminDatabases = getAdminDatabases("college:get-pending-tasks");
-
-      // Determine target teams
-      let targetTeams: AcademicTeam[] = [];
-
-      if (isHod) {
-        // HOD sees all groups in batch (or workspace)
-        const teamQueries = [Query.orderAsc("team_code")];
-        if (batchId) {
-          teamQueries.push(Query.equal("batch_id", batchId));
-        }
-        const allTeams = await adminDatabases.listDocuments<AcademicTeam>(
-          DATABASE_ID,
-          ACADEMIC_TEAMS_ID,
-          teamQueries
-        );
-        targetTeams = allTeams.documents;
-      } else {
-        // Faculty Guide sees only assigned groups (check both memberId and user.$id)
-        const guideDoc = await adminDatabases.listDocuments<TeamGuide>(
-          DATABASE_ID,
-          TEAM_GUIDES_ID,
-          [Query.contains("guide_member_id", [profile.id, user.$id])]
-        );
-
-        const teamIds = guideDoc.documents.map((g) => g.team_id);
-        if (teamIds.length > 0) {
-          const guideTeams = await adminDatabases.listDocuments<AcademicTeam>(
-            DATABASE_ID,
-            ACADEMIC_TEAMS_ID,
-            [Query.contains("id", teamIds)]
-          );
-          targetTeams = guideTeams.documents;
-        }
-      }
-
-      const projectIds = targetTeams.map((t) => t.project_id).filter(Boolean) as string[];
-      if (projectIds.length === 0) {
-        return c.json({ data: [] });
-      }
-
-      const teamByProjectId = new Map<string, AcademicTeam>();
-      for (const t of targetTeams) {
-        if (t.project_id) teamByProjectId.set(t.project_id, t);
-      }
-
-      const allTasksDoc = await adminDatabases.listDocuments<Task>(
-        DATABASE_ID,
-        TASKS_ID,
-        [
-          Query.contains("projectId", projectIds),
-        ]
-      );
-
-      // Filter tasks pending verification/review
-      const pendingTasks = allTasksDoc.documents.filter(
-        (t) =>
-          t.status === TaskStatus.IN_REVIEW ||
-          t.verification_status === "PENDING_GUIDE_REVIEW" ||
-          (t as unknown as { review_status?: string }).review_status === "READY_FOR_REVIEW"
-      );
-
-      const memberIds = Array.from(new Set(pendingTasks.map((t) => t.assigneeId).filter(Boolean)));
-      const membersDoc = await adminDatabases.listDocuments<{ id: string; name?: string; email?: string }>(
-        DATABASE_ID,
-        MEMBERS_ID,
-        memberIds.length > 0 ? [Query.contains("id", memberIds)] : []
-      );
-
-      const memberNameMap = new Map<string, string>();
-      for (const m of membersDoc.documents) {
-        memberNameMap.set(m.id, m.name || m.email || "Student");
-      }
-
-      const items: GuideTaskVerificationItem[] = pendingTasks.map((task) => {
-        const team = teamByProjectId.get(task.projectId);
-        const tAny = task as unknown as {
-          review_status?: string;
-          submission_notes?: string | null;
-          submission_file_url?: string | null;
-          submitted_for_review_at?: string | null;
-          reviewer_feedback?: string | null;
-        };
-
-        return {
-          id: task.$id || task.id,
-          name: task.name,
-          status: task.status,
-          verification_status:
-            task.verification_status || "PENDING_GUIDE_REVIEW",
-          review_status: (tAny.review_status as GuideTaskVerificationItem["review_status"]) || "READY_FOR_REVIEW",
-          submission_notes: tAny.submission_notes || null,
-          submission_file_url: tAny.submission_file_url || null,
-          submitted_for_review_at: tAny.submitted_for_review_at || null,
-          reviewer_feedback: tAny.reviewer_feedback || task.guide_feedback || null,
-          guide_feedback: task.guide_feedback || null,
-          verified_at: task.verified_at || null,
-          verified_by: task.verified_by || null,
-          due_date: task.dueDate,
-          team_id: team?.id || "",
-          team_code: team?.team_code || "GRP",
-          team_title: team?.title || "Academic Project",
-          assignee_name: memberNameMap.get(task.assigneeId) || "Student",
-        };
+      const items = await fetchGuideVerificationQueueItems({
+        workspaceId,
+        batchId,
+        userId: user.$id,
+        memberId: member.id,
+        isHod,
       });
 
       return c.json({ data: items });
@@ -3183,7 +2736,6 @@ const app = new Hono()
   // Alias for guide verification queue
   .get(
     "/guide/verification-queue",
-    sessionMiddleware,
     zValidator(
       "query",
       z.object({
@@ -3191,115 +2743,27 @@ const app = new Hono()
         batchId: z.string().optional(),
       })
     ),
+    withWorkspaceAuth(),
     async (c) => {
       const user = c.get("user");
-      const databases = c.get("databases");
-      const { workspaceId, batchId } = c.req.valid("query");
+      const workspaceId = c.get("workspaceId");
+      const member = c.get("member");
+      const profile = c.get("permissionProfile");
+      const permissions = c.get("permissions");
+      const collegePersona = c.get("collegePersona");
+      const { batchId } = c.req.valid("query");
 
-      const profile = await getMemberPermissionProfile(databases, workspaceId, user.$id);
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
+      const isHod =
+        Boolean(collegePersona?.isHod) ||
+        (profile.role?.level !== undefined && profile.role.level <= 10) ||
+        permissions.can("college:batches.manage");
 
-      const isHod = (profile.role?.level !== undefined && profile.role.level <= 10) || can(profile, "college:batches.manage");
-      const adminDatabases = getAdminDatabases("college:get-verification-queue");
-
-      let targetTeams: AcademicTeam[] = [];
-
-      if (isHod) {
-        const teamQueries = [Query.orderAsc("team_code")];
-        if (batchId) {
-          teamQueries.push(Query.equal("batch_id", batchId));
-        }
-        const allTeams = await adminDatabases.listDocuments<AcademicTeam>(
-          DATABASE_ID,
-          ACADEMIC_TEAMS_ID,
-          teamQueries
-        );
-        targetTeams = allTeams.documents;
-      } else {
-        const guideDoc = await adminDatabases.listDocuments<TeamGuide>(
-          DATABASE_ID,
-          TEAM_GUIDES_ID,
-          [Query.contains("guide_member_id", [profile.id, user.$id])]
-        );
-
-        const teamIds = guideDoc.documents.map((g) => g.team_id);
-        if (teamIds.length > 0) {
-          const guideTeams = await adminDatabases.listDocuments<AcademicTeam>(
-            DATABASE_ID,
-            ACADEMIC_TEAMS_ID,
-            [Query.contains("id", teamIds)]
-          );
-          targetTeams = guideTeams.documents;
-        }
-      }
-
-      const projectIds = targetTeams.map((t) => t.project_id).filter(Boolean) as string[];
-      if (projectIds.length === 0) {
-        return c.json({ data: [] });
-      }
-
-      const teamByProjectId = new Map<string, AcademicTeam>();
-      for (const t of targetTeams) {
-        if (t.project_id) teamByProjectId.set(t.project_id, t);
-      }
-
-      const allTasksDoc = await adminDatabases.listDocuments<Task>(
-        DATABASE_ID,
-        TASKS_ID,
-        [
-          Query.contains("projectId", projectIds),
-        ]
-      );
-
-      const pendingTasks = allTasksDoc.documents.filter(
-        (t) =>
-          t.status === TaskStatus.IN_REVIEW ||
-          t.verification_status === "PENDING_GUIDE_REVIEW" ||
-          (t as unknown as { review_status?: string }).review_status === "READY_FOR_REVIEW"
-      );
-
-      const memberIds = Array.from(new Set(pendingTasks.map((t) => t.assigneeId).filter(Boolean)));
-      const membersDoc = await adminDatabases.listDocuments<{ id: string; name?: string; email?: string }>(
-        DATABASE_ID,
-        MEMBERS_ID,
-        memberIds.length > 0 ? [Query.contains("id", memberIds)] : []
-      );
-
-      const memberNameMap = new Map<string, string>();
-      for (const m of membersDoc.documents) {
-        memberNameMap.set(m.id, m.name || m.email || "Student");
-      }
-
-      const items: GuideTaskVerificationItem[] = pendingTasks.map((task) => {
-        const team = teamByProjectId.get(task.projectId);
-        const tAny = task as unknown as {
-          review_status?: string;
-          submission_notes?: string | null;
-          submission_file_url?: string | null;
-          submitted_for_review_at?: string | null;
-          reviewer_feedback?: string | null;
-        };
-
-        return {
-          id: task.$id || task.id,
-          name: task.name,
-          status: task.status,
-          verification_status:
-            task.verification_status || "PENDING_GUIDE_REVIEW",
-          review_status: (tAny.review_status as GuideTaskVerificationItem["review_status"]) || "READY_FOR_REVIEW",
-          submission_notes: tAny.submission_notes || null,
-          submission_file_url: tAny.submission_file_url || null,
-          submitted_for_review_at: tAny.submitted_for_review_at || null,
-          reviewer_feedback: tAny.reviewer_feedback || task.guide_feedback || null,
-          guide_feedback: task.guide_feedback || null,
-          verified_at: task.verified_at || null,
-          verified_by: task.verified_by || null,
-          due_date: task.dueDate,
-          team_id: team?.id || "",
-          team_code: team?.team_code || "GRP",
-          team_title: team?.title || "Academic Project",
-          assignee_name: memberNameMap.get(task.assigneeId) || "Student",
-        };
+      const items = await fetchGuideVerificationQueueItems({
+        workspaceId,
+        batchId,
+        userId: user.$id,
+        memberId: member.id,
+        isHod,
       });
 
       return c.json({ data: items });
@@ -3311,24 +2775,12 @@ const app = new Hono()
   // ===========================================================================
   .post(
     "/tasks/:taskId/submit-work",
-    sessionMiddleware,
+    withWorkspaceAuth({ resource: "task" }),
     zValidator("json", submitTaskWorkSchema),
     async (c) => {
-      const user = c.get("user");
-      const databases = c.get("databases");
       const { taskId } = c.req.param();
       const { submissionNotes, submissionFileUrl } = c.req.valid("json");
-
       const adminDatabases = getAdminDatabases("college:submit-task-work");
-
-      const task = await adminDatabases
-        .getDocument<Task>(DATABASE_ID, TASKS_ID, taskId)
-        .catch(() => null);
-
-      if (!task) return c.json({ error: "Task not found" }, 404);
-
-      const profile = await getMemberPermissionProfile(databases, task.workspaceId, user.$id);
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
 
       const now = new Date().toISOString();
       const updated = await adminDatabases.updateDocument<Task>(
@@ -3352,26 +2804,15 @@ const app = new Hono()
 
   .post(
     "/tasks/:taskId/submit-review",
-    sessionMiddleware,
+    withWorkspaceAuth({ resource: "task" }),
     zValidator("json", submitTaskReviewSchema),
     async (c) => {
-      const user = c.get("user");
-      const databases = c.get("databases");
       const { taskId } = c.req.param();
       const body = c.req.valid("json");
       const notes = body.submissionNotes || body.notes;
       const fileUrl = body.submissionFileUrl || body.fileUrl;
 
       const adminDatabases = getAdminDatabases("college:submit-task-review");
-
-      const task = await adminDatabases
-        .getDocument<Task>(DATABASE_ID, TASKS_ID, taskId)
-        .catch(() => null);
-
-      if (!task) return c.json({ error: "Task not found" }, 404);
-
-      const profile = await getMemberPermissionProfile(databases, task.workspaceId, user.$id);
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
 
       const now = new Date().toISOString();
       const updated = await adminDatabases.updateDocument<Task>(
@@ -3399,27 +2840,24 @@ const app = new Hono()
   // ===========================================================================
   .post(
     "/tasks/:taskId/verify",
-    sessionMiddleware,
+    withWorkspaceAuth({ resource: "task" }),
     zValidator("json", verifyTaskSchema),
     async (c) => {
       const user = c.get("user");
-      const databases = c.get("databases");
       const { taskId } = c.req.param();
       const { decision, feedback } = c.req.valid("json");
+      const task = c.get("resolvedResource") as Task;
+      const member = c.get("member");
+      const profile = c.get("permissionProfile");
+      const permissions = c.get("permissions");
+      const collegePersona = c.get("collegePersona");
 
       const adminDatabases = getAdminDatabases("college:verify-task");
 
-      const task = await adminDatabases
-        .getDocument<Task>(DATABASE_ID, TASKS_ID, taskId)
-        .catch(() => null);
-
-      if (!task) return c.json({ error: "Task not found" }, 404);
-
-      const profile = await getMemberPermissionProfile(databases, task.workspaceId, user.$id);
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
-
-      const isHod = profile.role?.level !== undefined && profile.role.level <= 10;
-      const hasVerifyPerm = can(profile, "college:tasks.verify");
+      const isHod =
+        Boolean(collegePersona?.isHod) ||
+        (profile.role?.level !== undefined && profile.role.level <= 10);
+      const hasVerifyPerm = permissions.can("college:tasks.verify");
 
       // Check if actor is an assigned guide for the task's academic team
       let isAssignedGuide = false;
@@ -3434,7 +2872,7 @@ const app = new Hono()
         const guideMatch = await adminDatabases.listDocuments<TeamGuide>(
           DATABASE_ID,
           TEAM_GUIDES_ID,
-          [Query.equal("team_id", team.id), Query.contains("guide_member_id", [profile.id, user.$id])]
+          [Query.equal("team_id", team.id), Query.contains("guide_member_id", [member.id, user.$id])]
         );
         isAssignedGuide = guideMatch.documents.length > 0;
       }
@@ -3451,7 +2889,7 @@ const app = new Hono()
         guide_feedback: feedback || null,
         reviewer_feedback: feedback || null,
         reviewed_at: now,
-        reviewed_by: profile.id,
+        reviewed_by: member.id,
       };
 
       if (isApproved) {
@@ -3459,7 +2897,7 @@ const app = new Hono()
         updates.verification_status = "APPROVED";
         updates.review_status = "APPROVED";
         updates.verified_at = now;
-        updates.verified_by = profile.id;
+        updates.verified_by = member.id;
       } else {
         updates.status = TaskStatus.IN_PROGRESS;
         updates.verification_status = "CHANGES_REQUESTED";
@@ -3478,23 +2916,14 @@ const app = new Hono()
   )
   .get(
     "/student/my-group",
-    sessionMiddleware,
     zValidator("query", z.object({ workspaceId: z.string() })),
+    withWorkspaceAuth(),
     async (c) => {
       const user = c.get("user");
-      const { workspaceId } = c.req.valid("query");
-      const adminDatabases = getAdminDatabases("college:student-group");
-
-      // 1. Get current member
-      const memberDocs = await adminDatabases.listDocuments<{ id: string; name?: string; email?: string }>(
-        DATABASE_ID,
-        MEMBERS_ID,
-        [Query.equal("workspaceId", workspaceId), Query.equal("userId", user.$id), Query.limit(1)]
-      );
-      if (memberDocs.total === 0) return c.json({ data: null });
-
-      const member = memberDocs.documents[0];
+      const workspaceId = c.get("workspaceId");
+      const member = c.get("member");
       const memberId = member.id;
+      const adminDatabases = getAdminDatabases("college:student-group");
 
       // 2. Find team membership
       const teamMemberships = await adminDatabases.listDocuments<AcademicTeamMember>(

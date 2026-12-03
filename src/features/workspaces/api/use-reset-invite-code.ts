@@ -30,6 +30,7 @@ export const useResetInviteCode = () => {
 
       queryClient.invalidateQueries({ queryKey: ["workspaces"] });
       queryClient.invalidateQueries({ queryKey: ["workspace", data.$id] });
+      queryClient.invalidateQueries({ queryKey: ["workspace-bootstrap", data.$id] });
     },
     onError: (error) => {
       toast.error(error.message || "Failed to reset invite code");

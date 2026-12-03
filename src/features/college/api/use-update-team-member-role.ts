@@ -41,6 +41,7 @@ export const useUpdateTeamMemberRole = () => {
       queryClient.invalidateQueries({ queryKey: ["college-teams"] });
       queryClient.invalidateQueries({ queryKey: ["batch-overview"] });
       queryClient.invalidateQueries({ queryKey: ["college-persona"] });
+      queryClient.invalidateQueries({ queryKey: ["workspace-bootstrap"] });
       queryClient.invalidateQueries({ queryKey: ["members"] });
     },
     onError: (err: Error) => {

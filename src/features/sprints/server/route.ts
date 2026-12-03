@@ -4,11 +4,9 @@ import { zValidator } from "@hono/zod-validator";
 
 import { DATABASE_ID, SPRINTS_ID } from "@/config";
 import { ID, Query } from "@/lib/supabase";
-import { sessionMiddleware } from "@/lib/session-middleware";
+import { withWorkspaceAuth } from "@/lib/auth-middleware";
 import { Context } from "hono";
-import { getMember } from "@/features/members/utils";
 import { can } from "@/lib/permissions/engine";
-import { getMemberPermissionProfile } from "@/lib/permissions/server";
 
 import { createSprintSchema, updateSprintSchema } from "../schemas";
 import { Sprint, SprintStatus } from "../types";
@@ -19,7 +17,6 @@ const deny = (c: Context, key: string) =>
 const app = new Hono()
   .get(
     "/",
-    sessionMiddleware,
     zValidator(
       "query",
       z.object({
@@ -27,20 +24,10 @@ const app = new Hono()
         projectId: z.string().nullish(),
       })
     ),
+    withWorkspaceAuth({ includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
       const { workspaceId, projectId } = c.req.valid("query");
-
-      const member = await getMember({
-        databases,
-        workspaceId,
-        userId: user.$id,
-      });
-
-      if (!member) {
-        return c.json({ error: "Unauthorized" }, 401);
-      }
 
       const queries = [
         Query.equal("workspaceId", workspaceId),
@@ -60,45 +47,21 @@ const app = new Hono()
       return c.json({ data: sprints });
     }
   )
-  .get("/:sprintId", sessionMiddleware, async (c) => {
-    const user = c.get("user");
-    const databases = c.get("databases");
-    const { sprintId } = c.req.param();
-
-    const sprint = await databases.getDocument<Sprint>(
-      DATABASE_ID,
-      SPRINTS_ID,
-      sprintId
-    );
-
-    if (!sprint) {
-      return c.json({ error: "Sprint not found" }, 404);
-    }
-
-    const member = await getMember({
-      databases,
-      workspaceId: sprint.workspaceId,
-      userId: user.$id,
-    });
-
-    if (!member) {
-      return c.json({ error: "Unauthorized" }, 401);
-    }
+  .get("/:sprintId", withWorkspaceAuth({ resource: "sprint", includeCollegePersona: false }), async (c) => {
+    const sprint = c.get("resolvedResource") as Sprint;
 
     return c.json({ data: sprint });
   })
   .post(
     "/",
-    sessionMiddleware,
     zValidator("json", createSprintSchema),
+    withWorkspaceAuth({ includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
+      const profile = c.get("permissionProfile");
       const { workspaceId, projectId, name, goal, startDate, endDate } =
         c.req.valid("json");
 
-      const profile = await getMemberPermissionProfile(databases, workspaceId, user.$id);
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
       if (!can(profile, "sprints:manage", { projectId: projectId || undefined })) {
         return deny(c, "sprints:manage");
       }
@@ -123,26 +86,15 @@ const app = new Hono()
   )
   .patch(
     "/:sprintId",
-    sessionMiddleware,
     zValidator("json", updateSprintSchema),
+    withWorkspaceAuth({ resource: "sprint", includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
+      const profile = c.get("permissionProfile");
+      const sprint = c.get("resolvedResource") as Sprint;
       const { sprintId } = c.req.param();
       const updates = c.req.valid("json");
 
-      const sprint = await databases.getDocument<Sprint>(
-        DATABASE_ID,
-        SPRINTS_ID,
-        sprintId
-      );
-
-      if (!sprint) {
-        return c.json({ error: "Sprint not found" }, 404);
-      }
-
-      const profile = await getMemberPermissionProfile(databases, sprint.workspaceId, user.$id);
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
       if (!can(profile, "sprints:manage", { projectId: sprint.projectId || undefined })) {
         return deny(c, "sprints:manage");
       }
@@ -163,23 +115,12 @@ const app = new Hono()
       return c.json({ data: updatedSprint });
     }
   )
-  .delete("/:sprintId", sessionMiddleware, async (c) => {
-    const user = c.get("user");
+  .delete("/:sprintId", withWorkspaceAuth({ resource: "sprint", includeCollegePersona: false }), async (c) => {
     const databases = c.get("databases");
+    const profile = c.get("permissionProfile");
+    const sprint = c.get("resolvedResource") as Sprint;
     const { sprintId } = c.req.param();
 
-    const sprint = await databases.getDocument<Sprint>(
-      DATABASE_ID,
-      SPRINTS_ID,
-      sprintId
-    );
-
-    if (!sprint) {
-      return c.json({ error: "Sprint not found" }, 404);
-    }
-
-    const profile = await getMemberPermissionProfile(databases, sprint.workspaceId, user.$id);
-    if (!profile) return c.json({ error: "Unauthorized" }, 401);
     if (!can(profile, "sprints:manage", { projectId: sprint.projectId || undefined })) {
       return deny(c, "sprints:manage");
     }
@@ -188,23 +129,12 @@ const app = new Hono()
 
     return c.json({ data: { $id: sprintId, id: sprintId } });
   })
-  .post("/:sprintId/start", sessionMiddleware, async (c) => {
-    const user = c.get("user");
+  .post("/:sprintId/start", withWorkspaceAuth({ resource: "sprint", includeCollegePersona: false }), async (c) => {
     const databases = c.get("databases");
+    const profile = c.get("permissionProfile");
+    const sprint = c.get("resolvedResource") as Sprint;
     const { sprintId } = c.req.param();
 
-    const sprint = await databases.getDocument<Sprint>(
-      DATABASE_ID,
-      SPRINTS_ID,
-      sprintId
-    );
-
-    if (!sprint) {
-      return c.json({ error: "Sprint not found" }, 404);
-    }
-
-    const profile = await getMemberPermissionProfile(databases, sprint.workspaceId, user.$id);
-    if (!profile) return c.json({ error: "Unauthorized" }, 401);
     if (!can(profile, "sprints:manage", { projectId: sprint.projectId || undefined })) {
       return deny(c, "sprints:manage");
     }
@@ -221,23 +151,12 @@ const app = new Hono()
 
     return c.json({ data: updatedSprint });
   })
-  .post("/:sprintId/complete", sessionMiddleware, async (c) => {
-    const user = c.get("user");
+  .post("/:sprintId/complete", withWorkspaceAuth({ resource: "sprint", includeCollegePersona: false }), async (c) => {
     const databases = c.get("databases");
+    const profile = c.get("permissionProfile");
+    const sprint = c.get("resolvedResource") as Sprint;
     const { sprintId } = c.req.param();
 
-    const sprint = await databases.getDocument<Sprint>(
-      DATABASE_ID,
-      SPRINTS_ID,
-      sprintId
-    );
-
-    if (!sprint) {
-      return c.json({ error: "Sprint not found" }, 404);
-    }
-
-    const profile = await getMemberPermissionProfile(databases, sprint.workspaceId, user.$id);
-    if (!profile) return c.json({ error: "Unauthorized" }, 401);
     if (!can(profile, "sprints:manage", { projectId: sprint.projectId || undefined })) {
       return deny(c, "sprints:manage");
     }

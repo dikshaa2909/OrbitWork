@@ -39,6 +39,7 @@ export const useTransferOwnership = () => {
       toast.success("Workspace ownership transferred");
       queryClient.invalidateQueries({ queryKey: ["workspaces"] });
       queryClient.invalidateQueries({ queryKey: ["workspace", variables.param.workspaceId] });
+      queryClient.invalidateQueries({ queryKey: ["workspace-bootstrap", variables.param.workspaceId] });
       queryClient.invalidateQueries({ queryKey: ["members", variables.param.workspaceId] });
       queryClient.invalidateQueries({ queryKey: ["current-member", variables.param.workspaceId] });
     },

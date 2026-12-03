@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { toast } from "sonner";
 import {
@@ -48,7 +49,14 @@ import { useUpdateTeamMemberRole } from "@/features/college/api/use-update-team-
 import { useRemoveTeamMember } from "@/features/college/api/use-remove-team-member";
 import { Workspace } from "@/features/workspaces/types";
 import { AcademicTeam, GuideTaskVerificationItem } from "@/features/college/types";
-import { FacultyGroupProgressBoard } from "@/features/college/components/faculty-group-progress-board";
+
+const FacultyGroupProgressBoard = dynamic(
+  () =>
+    import("@/features/college/components/faculty-group-progress-board").then(
+      (m) => m.FacultyGroupProgressBoard
+    ),
+  { ssr: false }
+);
 
 interface CollegeGuideDashboardViewProps {
   workspace: Workspace;

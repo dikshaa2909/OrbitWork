@@ -2,21 +2,25 @@
 
 import React from "react";
 import { useWorkspaceId } from "@/features/workspaces/hooks/use-workspace-id";
-import { useGetMembers } from "@/features/members/api/use-get-members";
+import { useWorkspaceContext } from "@/hooks/use-workspace-context";
 
 import { WorkspaceFallbackScreen } from "@/components/workspace-fallback-screen";
 import { AwaitingPermissionsBanner } from "@/components/awaiting-permissions-banner";
-import { WorkspaceDashboard } from "@/features/workspaces/components/workspace-dashboard";
+import { WorkspaceDashboard, DashboardSkeleton } from "@/features/workspaces/components/workspace-dashboard";
 
 // Re-export dashboard widgets for other consumers
 export * from "@/features/workspaces/components/dashboard-widgets";
 
 export const WorkspaceIdClient = () => {
   const workspaceId = useWorkspaceId();
-  const { data: members, isLoading: isLoadingMembers } = useGetMembers({ workspaceId });
+  const { data: bootstrap, isReady } = useWorkspaceContext({ workspaceId });
 
-  // Only show fallback screen when initial member check finishes and user has no access
-  if (!isLoadingMembers && !members) {
+  if (!isReady) {
+    return <DashboardSkeleton />;
+  }
+
+  // Only show fallback screen when bootstrap finishes and user has no access
+  if (!bootstrap) {
     return (
       <WorkspaceFallbackScreen
         title="Workspace Not Accessible"

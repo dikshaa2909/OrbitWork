@@ -25,6 +25,7 @@ export const useDeleteRole = () => {
       toast.success("Role deleted successfully");
       queryClient.invalidateQueries({ queryKey: ["roles"] });
       queryClient.invalidateQueries({ queryKey: ["effective-permissions"] });
+      queryClient.invalidateQueries({ queryKey: ["workspace-bootstrap"] });
       queryClient.invalidateQueries({ queryKey: ["members"] });
       queryClient.invalidateQueries({ queryKey: ["role-audit-logs"] });
     },

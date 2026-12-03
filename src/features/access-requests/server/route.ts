@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import { zValidator } from "@hono/zod-validator";
-import { sessionMiddleware } from "@/lib/session-middleware";
+import { withWorkspaceAuth } from "@/lib/auth-middleware";
 import { ID, Query, createAdminClient } from "@/lib/supabase";
 import {
   ACCESS_REQUESTS_ID,
@@ -85,7 +85,6 @@ const app = new Hono()
   // ── CREATE REQUEST ──────────────────────────────────────────────────────
   .post(
     "/",
-    sessionMiddleware,
     zValidator(
       "json",
       z.object({
@@ -96,13 +95,12 @@ const app = new Hono()
         reason: z.string().max(500).optional(),
       })
     ),
+    withWorkspaceAuth({ includeCollegePersona: false }),
     async (c) => {
       const user = c.get("user");
       const databases = c.get("databases");
+      const profile = c.get("permissionProfile");
       const { workspaceId, permissionKey, resourceType, resourceId, reason } = c.req.valid("json");
-
-      const profile = await getMemberPermissionProfile(databases, workspaceId, user.$id);
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
 
       // Deduplicate: block if identical PENDING request exists
       try {
@@ -155,15 +153,12 @@ const app = new Hono()
   // ── LIST MY REQUESTS ─────────────────────────────────────────────────────
   .get(
     "/mine",
-    sessionMiddleware,
     zValidator("query", z.object({ workspaceId: z.string() })),
+    withWorkspaceAuth({ includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
+      const profile = c.get("permissionProfile");
       const { workspaceId } = c.req.valid("query");
-
-      const profile = await getMemberPermissionProfile(databases, workspaceId, user.$id);
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
 
       try {
         const requests = await databases.listDocuments<AccessRequest>(
@@ -183,18 +178,16 @@ const app = new Hono()
   // ── LIST FOR REVIEW ───────────────────────────────────────────────────────
   .get(
     "/review",
-    sessionMiddleware,
     zValidator("query", z.object({
       workspaceId: z.string(),
       status: z.enum(["PENDING","APPROVED","DENIED","CANCELLED","EXPIRED"]).optional(),
     })),
+    withWorkspaceAuth({ includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
+      const profile = c.get("permissionProfile");
       const { workspaceId, status } = c.req.valid("query");
 
-      const profile = await getMemberPermissionProfile(databases, workspaceId, user.$id);
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
       if (!can(profile, "requests:review")) {
         return c.json({ error: "Forbidden", requiredPermission: "requests:review", canRequest: true }, 403);
       }
@@ -229,7 +222,6 @@ const app = new Hono()
   // ── APPROVE ───────────────────────────────────────────────────────────────
   .post(
     "/:requestId/approve",
-    sessionMiddleware,
     zValidator(
       "json",
       z.object({
@@ -239,19 +231,17 @@ const app = new Hono()
         reviewNote: z.string().max(500).optional(),
       })
     ),
+    withWorkspaceAuth({ resource: "access_request", includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
+      const profile = c.get("permissionProfile");
+      const request = c.get("resolvedResource") as AccessRequest;
       const { requestId } = c.req.param();
       const { workspaceId, grantType, expiresAt, reviewNote } = c.req.valid("json");
 
-      const profile = await getMemberPermissionProfile(databases, workspaceId, user.$id);
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
       if (!can(profile, "requests:review")) {
         return c.json({ error: "Forbidden", requiredPermission: "requests:review", canRequest: true }, 403);
       }
-
-      const request = await databases.getDocument<AccessRequest>(DATABASE_ID, ACCESS_REQUESTS_ID, requestId);
       if (!request || request.workspaceId !== workspaceId) return c.json({ error: "Not found" }, 404);
       if (request.status !== "PENDING") return c.json({ error: "Request is not pending" }, 400);
 
@@ -321,24 +311,22 @@ const app = new Hono()
   // ── DENY ─────────────────────────────────────────────────────────────────
   .post(
     "/:requestId/deny",
-    sessionMiddleware,
     zValidator("json", z.object({
       workspaceId: z.string(),
       reviewNote: z.string().max(500).optional(),
     })),
+    withWorkspaceAuth({ resource: "access_request", includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
+      const profile = c.get("permissionProfile");
+      const request = c.get("resolvedResource") as AccessRequest;
       const { requestId } = c.req.param();
       const { workspaceId, reviewNote } = c.req.valid("json");
 
-      const profile = await getMemberPermissionProfile(databases, workspaceId, user.$id);
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
       if (!can(profile, "requests:review")) {
         return c.json({ error: "Forbidden", requiredPermission: "requests:review", canRequest: true }, 403);
       }
 
-      const request = await databases.getDocument<AccessRequest>(DATABASE_ID, ACCESS_REQUESTS_ID, requestId);
       if (!request || request.workspaceId !== workspaceId) return c.json({ error: "Not found" }, 404);
       if (request.status !== "PENDING") return c.json({ error: "Request is not pending" }, 400);
 
@@ -378,18 +366,15 @@ const app = new Hono()
   // ── CANCEL (requester) ───────────────────────────────────────────────────
   .post(
     "/:requestId/cancel",
-    sessionMiddleware,
     zValidator("json", z.object({ workspaceId: z.string() })),
+    withWorkspaceAuth({ resource: "access_request", includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
+      const profile = c.get("permissionProfile");
+      const request = c.get("resolvedResource") as AccessRequest;
       const { requestId } = c.req.param();
       const { workspaceId } = c.req.valid("json");
 
-      const profile = await getMemberPermissionProfile(databases, workspaceId, user.$id);
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
-
-      const request = await databases.getDocument<AccessRequest>(DATABASE_ID, ACCESS_REQUESTS_ID, requestId);
       if (!request || request.workspaceId !== workspaceId) return c.json({ error: "Not found" }, 404);
       if (request.requesterId !== profile.id) return c.json({ error: "Cannot cancel another member's request" }, 403);
       if (request.status !== "PENDING") return c.json({ error: "Request is not pending" }, 400);

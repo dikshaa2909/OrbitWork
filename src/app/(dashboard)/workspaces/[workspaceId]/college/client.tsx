@@ -3,31 +3,27 @@
 import React, { useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
-import { Loader2 } from "lucide-react";
 import { useWorkspaceId } from "@/features/workspaces/hooks/use-workspace-id";
-import { useCollegePersona } from "@/features/college/hooks/use-college-persona";
+import { useWorkspaceContext } from "@/hooks/use-workspace-context";
 import { BatchesView } from "@/features/college/components/batches-view";
+import { DashboardSkeleton } from "@/features/workspaces/components/dashboard-skeleton";
 
 export const CollegeClient = () => {
   const workspaceId = useWorkspaceId();
   const router = useRouter();
-  const { isStudent, isTeamLead, isHod, isGuide, isLoading } = useCollegePersona(workspaceId);
+  const { isStudent, isTeamLead, isHod, isGuide, isReady } = useWorkspaceContext({ workspaceId });
 
   const isAnyStudent = (isStudent || isTeamLead) && !isHod && !isGuide;
 
   useEffect(() => {
-    if (!isLoading && isAnyStudent) {
+    if (isReady && isAnyStudent) {
       toast.error("Students manage project deliverables directly from their Group Workspace.");
       router.replace(`/workspaces/${workspaceId}`);
     }
-  }, [isLoading, isAnyStudent, router, workspaceId]);
+  }, [isReady, isAnyStudent, router, workspaceId]);
 
-  if (isLoading || isAnyStudent) {
-    return (
-      <div className="flex items-center justify-center min-h-[360px]">
-        <Loader2 className="size-6 animate-spin text-muted-foreground" />
-      </div>
-    );
+  if (!isReady || isAnyStudent) {
+    return <DashboardSkeleton />;
   }
 
   return (

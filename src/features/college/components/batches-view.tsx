@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect } from "react";
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import {
@@ -31,12 +32,30 @@ import { toast } from "sonner";
 import { useGetBatches } from "../api/use-get-batches";
 import { useCreateBatch } from "../api/use-create-batch";
 import { useGetAcademicTeams } from "../api/use-get-academic-teams";
-import { TeamsTab } from "./teams-tab";
-import { BatchOverviewTab } from "./batch-overview-tab";
-import { GuideVerificationQueue } from "./guide-verification-queue";
-import { HodMilestonesOverview } from "./hod-milestones-overview";
-import { FacultyMilestoneEvaluation } from "./faculty-milestone-evaluation";
-import { StudentMilestonePortal } from "./student-milestone-portal";
+const TeamsTab = dynamic(
+  () => import("./teams-tab").then((m) => m.TeamsTab),
+  { ssr: false }
+);
+const BatchOverviewTab = dynamic(
+  () => import("./batch-overview-tab").then((m) => m.BatchOverviewTab),
+  { ssr: false }
+);
+const GuideVerificationQueue = dynamic(
+  () => import("./guide-verification-queue").then((m) => m.GuideVerificationQueue),
+  { ssr: false }
+);
+const HodMilestonesOverview = dynamic(
+  () => import("./hod-milestones-overview").then((m) => m.HodMilestonesOverview),
+  { ssr: false }
+);
+const FacultyMilestoneEvaluation = dynamic(
+  () => import("./faculty-milestone-evaluation").then((m) => m.FacultyMilestoneEvaluation),
+  { ssr: false }
+);
+const StudentMilestonePortal = dynamic(
+  () => import("./student-milestone-portal").then((m) => m.StudentMilestonePortal),
+  { ssr: false }
+);
 import { StatCard } from "./stat-card";
 import { usePermissions } from "@/hooks/use-permissions";
 import { useCollegePersona } from "../hooks/use-college-persona";

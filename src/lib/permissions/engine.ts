@@ -1,4 +1,4 @@
-import { HIERARCHY_LEVELS } from "./catalog";
+import { HIERARCHY_LEVELS, PERMISSIONS_CATALOG } from "./catalog";
 
 export interface RoleData {
   id?: string;
@@ -263,13 +263,24 @@ export function getEffectivePermissions(
     return {};
   }
 
-  // Owner has all permissions
-  if (member.role.level === HIERARCHY_LEVELS.OWNER || member.role.name.toLowerCase() === "owner") {
+  // Real Owner (workspace creator or system level-0 Owner) gets all catalog permissions
+  // serialized as a plain JSON-safe dictionary (never a custom role merely named "Owner").
+  const isOwner =
+    member.isWorkspaceOwner === true ||
+    (member.role.isSystem === true && member.role.level === HIERARCHY_LEVELS.OWNER);
+  if (isOwner) {
     const all: Record<string, boolean> = {};
-    // Import all keys
-    return new Proxy(all, {
-      get: () => true,
-    });
+    for (const perm of PERMISSIONS_CATALOG) {
+      all[perm.key] = true;
+    }
+    if (Array.isArray(member.role.permissions)) {
+      for (const key of member.role.permissions) {
+        all[key] = true;
+      }
+    } else {
+      Object.assign(all, member.role.permissions);
+    }
+    return all;
   }
 
   let effectiveRole = member.role;

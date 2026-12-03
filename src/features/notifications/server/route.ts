@@ -42,9 +42,19 @@ const app = new Hono()
     sessionMiddleware,
     async (c) => {
       const databases = c.get("databases");
+      const user = c.get("user");
       const { notificationId } = c.req.param();
 
       try {
+        const existing = await databases.getDocument<{ $id: string; userId: string }>(
+          DATABASE_ID,
+          NOTIFICATIONS_ID,
+          notificationId
+        );
+        if (!existing || existing.userId !== user.$id) {
+          return c.json({ error: "Forbidden" }, 403);
+        }
+
         await databases.updateDocument(DATABASE_ID, NOTIFICATIONS_ID, notificationId, { read: true });
         return c.json({ data: { id: notificationId, read: true } });
       } catch {

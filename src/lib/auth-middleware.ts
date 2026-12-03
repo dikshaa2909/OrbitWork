@@ -1,35 +1,406 @@
 import "server-only";
 
+import type { Context } from "hono";
 import { createMiddleware } from "hono/factory";
-import { getMemberPermissionProfile } from "@/lib/permissions/server";
-import { can, type MemberPermissionProfile, type PermissionContext } from "@/lib/permissions/engine";
-import type { Databases, AuthUser, Account, Storage, Users } from "@/lib/supabase";
+
+import {
+  ACADEMIC_TEAMS_ID,
+  ACCESS_REQUESTS_ID,
+  BATCHES_ID,
+  CHANNELS_ID,
+  DATABASE_ID,
+  INVITE_LINKS_ID,
+  MEMBERS_ID,
+  MILESTONES_ID,
+  PROJECTS_ID,
+  ROLES_ID,
+  SPRINTS_ID,
+  SUBMISSIONS_ID,
+  TASKS_ID,
+  TEAMS_ID,
+} from "@/config";
+import type { Batch, AcademicTeam, Milestone, Submission } from "@/features/college/types";
+import type { Member } from "@/features/members/types";
+import type { Task } from "@/features/tasks/types";
+import type { Workspace } from "@/features/workspaces/types";
+import { resolveCollegePersona, type CollegePersonaData } from "@/lib/college/persona";
+import {
+  can,
+  type MemberPermissionProfile,
+  type PermissionContext,
+  type RoleData,
+} from "@/lib/permissions/engine";
+import {
+  getMemberPermissionProfile,
+  resolveWorkspaceMemberProfile,
+} from "@/lib/permissions/server";
+import { attachSessionToContext, type SessionVariables } from "@/lib/session-middleware";
+import type { Databases } from "@/lib/supabase";
+import { getAdminDatabases } from "@/lib/supabase";
+
+export type WorkspaceMemberContext = Member & {
+  id: string;
+  $id: string;
+  roleName: string;
+};
+
+export interface WorkspacePermissionsContext {
+  role: RoleData;
+  effective: Record<string, boolean>;
+  can: (permissionKey: string, context?: PermissionContext) => boolean;
+}
+
+export type WorkspaceResourceType =
+  | "workspace"
+  | "batch"
+  | "team"
+  | "milestone"
+  | "submission"
+  | "task"
+  | "member"
+  | "project"
+  | "sprint"
+  | "role"
+  | "org_team"
+  | "invite_link"
+  | "access_request"
+  | "channel";
+
+export type WorkspaceAuthVars = {
+  Variables: SessionVariables & {
+    workspaceId: string;
+    workspace: Workspace;
+    member: WorkspaceMemberContext;
+    permissionProfile: MemberPermissionProfile;
+    permissions: WorkspacePermissionsContext;
+    collegePersona: CollegePersonaData | null;
+    resolvedResource?: unknown;
+  };
+};
+
+export interface WithWorkspaceAuthOptions {
+  /** Custom workspaceId extractor (takes precedence over default/resource extraction) */
+  resolveWorkspaceId?: (c: Context<WorkspaceAuthVars>) => Promise<string | null | undefined> | string | null | undefined;
+  /** Resolve workspaceId automatically from a nested route resource param */
+  resource?: WorkspaceResourceType;
+  /** Optional single permission key (or list where ANY match grants access) */
+  permission?: string | string[];
+  /** Optional context builder passed to `can(profile, key, ctx)` */
+  getPermissionContext?: (c: Context<WorkspaceAuthVars>) => PermissionContext | undefined;
+  /** Optional custom authorization predicate after member/permissions/collegePersona resolve */
+  authorize?: (ctx: {
+    c: Context<WorkspaceAuthVars>;
+    workspace: Workspace;
+    member: WorkspaceMemberContext;
+    permissions: WorkspacePermissionsContext;
+    profile: MemberPermissionProfile;
+    collegePersona: CollegePersonaData | null;
+  }) => Promise<boolean | Response> | boolean | Response;
+  /**
+   * Controls whether `collegePersona` is attached:
+   * - `"auto"` (default): resolves in parallel when `workspace.type === "COLLEGE"`
+   * - `true`: always resolves
+   * - `false`: skips resolution and sets `null`
+   */
+  includeCollegePersona?: boolean | "auto";
+}
+
+async function resolveWorkspaceFromResource(
+  resource: WorkspaceResourceType,
+  c: Context<WorkspaceAuthVars>
+): Promise<{ workspaceId?: string; resourceRecord?: unknown; errorResponse?: Response }> {
+  const adminDatabases = getAdminDatabases(`auth:resolve-${resource}`);
+
+  if (resource === "batch") {
+    const batchId = c.req.param("batchId");
+    if (!batchId) return { errorResponse: c.json({ error: "Missing batchId" }, 400) };
+    const batch = await adminDatabases
+      .getDocument<Batch>(DATABASE_ID, BATCHES_ID, batchId)
+      .catch(() => null);
+    if (!batch) return { errorResponse: c.json({ error: "Batch not found" }, 404) };
+    return { workspaceId: batch.workspace_id, resourceRecord: batch };
+  }
+
+  if (resource === "team") {
+    const teamId = c.req.param("teamId");
+    if (!teamId) return { errorResponse: c.json({ error: "Missing teamId" }, 400) };
+    const team = await adminDatabases
+      .getDocument<AcademicTeam>(DATABASE_ID, ACADEMIC_TEAMS_ID, teamId)
+      .catch(() => null);
+    if (!team) return { errorResponse: c.json({ error: "Team not found" }, 404) };
+    const batch = await adminDatabases
+      .getDocument<Batch>(DATABASE_ID, BATCHES_ID, team.batch_id)
+      .catch(() => null);
+    if (!batch) return { errorResponse: c.json({ error: "Batch not found" }, 404) };
+    return { workspaceId: batch.workspace_id, resourceRecord: { team, batch } };
+  }
+
+  if (resource === "milestone") {
+    const milestoneId = c.req.param("milestoneId");
+    if (!milestoneId) return { errorResponse: c.json({ error: "Missing milestoneId" }, 400) };
+    const milestone = await adminDatabases
+      .getDocument<Milestone>(DATABASE_ID, MILESTONES_ID, milestoneId)
+      .catch(() => null);
+    if (!milestone) return { errorResponse: c.json({ error: "Milestone not found" }, 404) };
+    const batch = await adminDatabases
+      .getDocument<Batch>(DATABASE_ID, BATCHES_ID, milestone.batch_id)
+      .catch(() => null);
+    if (!batch) return { errorResponse: c.json({ error: "Batch not found" }, 404) };
+    return { workspaceId: batch.workspace_id, resourceRecord: { milestone, batch } };
+  }
+
+  if (resource === "submission") {
+    const submissionId = c.req.param("submissionId");
+    if (!submissionId) return { errorResponse: c.json({ error: "Missing submissionId" }, 400) };
+    const submission = await adminDatabases
+      .getDocument<Submission>(DATABASE_ID, SUBMISSIONS_ID, submissionId)
+      .catch(() => null);
+    if (!submission) return { errorResponse: c.json({ error: "Submission not found" }, 404) };
+    const milestone = await adminDatabases
+      .getDocument<Milestone>(DATABASE_ID, MILESTONES_ID, submission.milestone_id)
+      .catch(() => null);
+    if (!milestone) return { errorResponse: c.json({ error: "Milestone not found" }, 404) };
+    const batch = await adminDatabases
+      .getDocument<Batch>(DATABASE_ID, BATCHES_ID, milestone.batch_id)
+      .catch(() => null);
+    if (!batch) return { errorResponse: c.json({ error: "Batch not found" }, 404) };
+    return { workspaceId: batch.workspace_id, resourceRecord: { submission, milestone, batch } };
+  }
+
+  if (resource === "task") {
+    const taskId = c.req.param("taskId");
+    if (!taskId) return { errorResponse: c.json({ error: "Missing taskId" }, 400) };
+    const task = await adminDatabases
+      .getDocument<Task>(DATABASE_ID, TASKS_ID, taskId)
+      .catch(() => null);
+    if (!task) return { errorResponse: c.json({ error: "Task not found" }, 404) };
+    return { workspaceId: task.workspaceId, resourceRecord: task };
+  }
+
+  if (resource === "member") {
+    const memberId = c.req.param("memberId");
+    if (!memberId) return { errorResponse: c.json({ error: "Missing memberId" }, 400) };
+    const targetMember = await adminDatabases
+      .getDocument<Member>(DATABASE_ID, MEMBERS_ID, memberId)
+      .catch(() => null);
+    if (!targetMember) return { errorResponse: c.json({ error: "Member not found" }, 404) };
+    return { workspaceId: targetMember.workspaceId, resourceRecord: targetMember };
+  }
+
+  const singleTableResourceMap: Record<
+    string,
+    { paramKey: string; table: string; workspaceField: string; label: string }
+  > = {
+    project: { paramKey: "projectId", table: PROJECTS_ID, workspaceField: "workspaceId", label: "Project" },
+    sprint: { paramKey: "sprintId", table: SPRINTS_ID, workspaceField: "workspaceId", label: "Sprint" },
+    role: { paramKey: "roleId", table: ROLES_ID, workspaceField: "workspaceId", label: "Role" },
+    org_team: { paramKey: "teamId", table: TEAMS_ID, workspaceField: "workspaceId", label: "Team" },
+    invite_link: { paramKey: "linkId", table: INVITE_LINKS_ID, workspaceField: "workspaceId", label: "Invite link" },
+    access_request: { paramKey: "requestId", table: ACCESS_REQUESTS_ID, workspaceField: "workspaceId", label: "Access request" },
+    channel: { paramKey: "channelId", table: CHANNELS_ID, workspaceField: "workspace_id", label: "Channel" },
+  };
+
+  const mapping = singleTableResourceMap[resource];
+  if (mapping) {
+    const resourceId = c.req.param(mapping.paramKey);
+    if (!resourceId) {
+      return { errorResponse: c.json({ error: `Missing ${mapping.paramKey}` }, 400) };
+    }
+    const doc = await adminDatabases
+      .getDocument<Record<string, unknown>>(DATABASE_ID, mapping.table, resourceId)
+      .catch(() => null);
+    if (!doc) {
+      return { errorResponse: c.json({ error: `${mapping.label} not found` }, 404) };
+    }
+    return { workspaceId: doc[mapping.workspaceField] as string, resourceRecord: doc };
+  }
+
+  return {};
+}
+
+async function extractWorkspaceId(
+  c: Context<WorkspaceAuthVars>,
+  options?: WithWorkspaceAuthOptions
+): Promise<{ workspaceId?: string; resourceRecord?: unknown; errorResponse?: Response }> {
+  if (options?.resolveWorkspaceId) {
+    const customId = await options.resolveWorkspaceId(c);
+    return { workspaceId: customId || undefined };
+  }
+
+  if (options?.resource && options.resource !== "workspace") {
+    return resolveWorkspaceFromResource(options.resource, c);
+  }
+
+  const paramId = c.req.param("workspaceId");
+  if (paramId) return { workspaceId: paramId };
+
+  const queryId = c.req.query("workspaceId");
+  if (queryId) return { workspaceId: queryId };
+
+  try {
+    const validQuery = (c.req.valid as unknown as (t: string) => Record<string, unknown>)("query");
+    if (typeof validQuery?.workspaceId === "string" && validQuery.workspaceId) {
+      return { workspaceId: validQuery.workspaceId };
+    }
+  } catch {
+    // Ignore when zValidator("query") did not run
+  }
+
+  try {
+    const validJson = (c.req.valid as unknown as (t: string) => Record<string, unknown>)("json");
+    if (typeof validJson?.workspaceId === "string" && validJson.workspaceId) {
+      return { workspaceId: validJson.workspaceId };
+    }
+  } catch {
+    // Ignore when zValidator("json") did not run
+  }
+
+  const contentType = c.req.header("content-type") || "";
+  if (contentType.includes("application/json")) {
+    try {
+      const body = (await c.req.raw.clone().json()) as { workspaceId?: string } | null;
+      if (body?.workspaceId) return { workspaceId: body.workspaceId };
+    } catch {
+      // Ignore malformed JSON
+    }
+  }
+
+  return {};
+}
+
+/**
+ * Unified Hono workspace authentication, membership, permissions, and college persona middleware.
+ * Consolidates cookie session verification, `public.members` resolution (`member.id` TEXT),
+ * RBAC engine evaluation (`permissions`), and academic persona (`collegePersona`) into one step.
+ */
+export const withWorkspaceAuth = (options?: WithWorkspaceAuthOptions) =>
+  createMiddleware<WorkspaceAuthVars>(async (c, next) => {
+    // 1. Validate Supabase session cookie and attach session clients + user
+    const authError = await attachSessionToContext(c as never);
+    if (authError) {
+      return authError;
+    }
+
+    const databases = c.get("databases");
+    const user = c.get("user");
+
+    // 2. Resolve workspaceId (directly from request or via parent resource)
+    const { workspaceId, resourceRecord, errorResponse } = await extractWorkspaceId(c, options);
+    if (errorResponse) {
+      return errorResponse;
+    }
+    if (!workspaceId) {
+      return c.json({ error: "Missing workspaceId" }, 400);
+    }
+
+    // 3. Resolve workspace, member (public.members.id TEXT), permissionProfile & effectivePermissions
+    const resolved = await resolveWorkspaceMemberProfile(databases, workspaceId, user.$id);
+    if (!resolved) {
+      return c.json(
+        { error: "Unauthorized: you are not a member of this workspace" },
+        401
+      );
+    }
+
+    const permissionsContext: WorkspacePermissionsContext = {
+      role: resolved.profile.role,
+      effective: resolved.effectivePermissions,
+      can: (permissionKey: string, ctx?: PermissionContext) =>
+        can(resolved.profile, permissionKey, ctx),
+    };
+
+    // 4. Resolve collegePersona when workspace is COLLEGE (or explicitly requested)
+    const shouldResolvePersona =
+      options?.includeCollegePersona === true ||
+      (options?.includeCollegePersona !== false && resolved.workspace.type === "COLLEGE");
+
+    const collegePersona = shouldResolvePersona
+      ? await resolveCollegePersona(resolved.profile, user.$id)
+      : null;
+
+    // 5. Optional declarative permission check
+    if (options?.permission) {
+      const keys = Array.isArray(options.permission) ? options.permission : [options.permission];
+      const permCtx = options.getPermissionContext ? options.getPermissionContext(c) : undefined;
+      const allowed = keys.some((k) => permissionsContext.can(k, permCtx));
+      if (!allowed) {
+        const primaryKey = keys[0];
+        return c.json(
+          {
+            error: `Forbidden: '${primaryKey}' permission required`,
+            requiredPermission: primaryKey,
+            canRequest: true,
+          },
+          403
+        );
+      }
+    }
+
+    // 6. Optional custom authorization check
+    if (options?.authorize) {
+      const authDecision = await options.authorize({
+        c,
+        workspace: resolved.workspace,
+        member: resolved.member,
+        permissions: permissionsContext,
+        profile: resolved.profile,
+        collegePersona,
+      });
+      if (authDecision instanceof Response) {
+        return authDecision;
+      }
+      if (!authDecision) {
+        return c.json({ error: "Forbidden: insufficient permissions" }, 403);
+      }
+    }
+
+    // 7. Attach unified context variables
+    c.set("workspaceId", workspaceId);
+    c.set("workspace", resolved.workspace);
+    c.set("member", resolved.member);
+    c.set("permissionProfile", resolved.profile);
+    c.set("permissions", permissionsContext);
+    c.set("collegePersona", collegePersona);
+    if (resourceRecord !== undefined) {
+      c.set("resolvedResource", resourceRecord);
+    }
+
+    await next();
+  });
+
+/**
+ * Verifies that `candidateMemberId` is a valid `public.members.id` (TEXT) record
+ * belonging to `workspaceId` (blocks cross-workspace member IDOR and raw auth.users UUID FKs).
+ */
+export async function verifyWorkspaceMemberId(
+  databases: Databases,
+  workspaceId: string,
+  candidateMemberId: string
+): Promise<Member | null> {
+  if (!candidateMemberId) return null;
+  const target = await databases
+    .getDocument<Member>(DATABASE_ID, MEMBERS_ID, candidateMemberId)
+    .catch(() => null);
+  if (!target || target.workspaceId !== workspaceId) {
+    return null;
+  }
+  return target;
+}
 
 // ---------------------------------------------------------------------------
-// Context types
+// Legacy compatibility exports (backed by the same permission profile loader)
 // ---------------------------------------------------------------------------
-type AuthVars = {
-  Variables: {
-    account: Account;
-    databases: Databases;
-    storage: Storage;
-    users: Users;
-    user: AuthUser;
+type LegacyAuthVars = {
+  Variables: SessionVariables & {
     permissionProfile: MemberPermissionProfile;
     workspaceId: string;
   };
 };
 
-// ---------------------------------------------------------------------------
-// requireWorkspaceMember
-// Loads the caller's MemberPermissionProfile for a workspaceId (from query,
-// body, or path params) and attaches it to c.var.permissionProfile.
-// Returns 401 if not a member.
-// ---------------------------------------------------------------------------
 export const requireWorkspaceMember = (
-  getWorkspaceId: (c: Parameters<ReturnType<typeof createMiddleware<AuthVars>>>[0]) => string | undefined
+  getWorkspaceId: (c: Context<LegacyAuthVars>) => string | undefined
 ) =>
-  createMiddleware<AuthVars>(async (c, next) => {
+  createMiddleware<LegacyAuthVars>(async (c, next) => {
     const databases = c.get("databases");
     const user = c.get("user");
 
@@ -51,16 +422,11 @@ export const requireWorkspaceMember = (
     await next();
   });
 
-// ---------------------------------------------------------------------------
-// requirePermission
-// Must run AFTER requireWorkspaceMember (profile must be on context).
-// Returns 403 with { error, requiredPermission, canRequest: true } on denial.
-// ---------------------------------------------------------------------------
 export const requirePermission = (
   permissionKey: string,
-  getContext?: (c: Parameters<ReturnType<typeof createMiddleware<AuthVars>>>[0]) => PermissionContext | undefined
+  getContext?: (c: Context<LegacyAuthVars>) => PermissionContext | undefined
 ) =>
-  createMiddleware<AuthVars>(async (c, next) => {
+  createMiddleware<LegacyAuthVars>(async (c, next) => {
     const profile = c.get("permissionProfile");
     if (!profile) {
       return c.json({ error: "Unauthorized: no permission profile loaded" }, 401);
@@ -81,9 +447,6 @@ export const requirePermission = (
     await next();
   });
 
-// ---------------------------------------------------------------------------
-// Helper: extract workspaceId from common locations in Hono request
-// ---------------------------------------------------------------------------
 export function wsFromQuery(c: { req: { valid: (t: "query") => Record<string, string> } }): string | undefined {
   try {
     return (c.req.valid("query") as Record<string, string>)?.workspaceId;

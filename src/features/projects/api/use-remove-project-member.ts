@@ -25,6 +25,7 @@ export const useRemoveProjectMember = () => {
       toast.success("Project role override removed");
       queryClient.invalidateQueries({ queryKey: ["project-members", param.projectId] });
       queryClient.invalidateQueries({ queryKey: ["effective-permissions"] });
+      queryClient.invalidateQueries({ queryKey: ["workspace-bootstrap"] });
     },
     onError: (error) => {
       toast.error(error.message || "Failed to remove project override");

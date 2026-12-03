@@ -46,8 +46,13 @@ import { useGetTasks } from "../api/use-get-tasks";
 import { useTaskFilters } from "../hooks/use-task-filters";
 import { useCreateTaskModal } from "../hooks/use-create-task-modal";
 import { useBulkUpdateTasks } from "../api/use-bulk-update-tasks";
-import { SprintList } from "@/features/sprints/components/sprint-list";
 import { usePermissions } from "@/hooks/use-permissions";
+import { useWorkspaceContext } from "@/hooks/use-workspace-context";
+
+const SprintList = dynamic(
+  () => import("@/features/sprints/components/sprint-list").then((m) => m.SprintList),
+  { ssr: false }
+);
 import { GuardedAction } from "@/components/guarded-action";
 
 interface TaskViewSwitcherProps {
@@ -69,6 +74,7 @@ export const TaskViewSwitcher = ({ hideProjectFilter }: TaskViewSwitcherProps) =
   const paramProjectId = useProjectId();
   const { open } = useCreateTaskModal();
   const { canManageSprints } = usePermissions(workspaceId);
+  const { isReady, isCollege } = useWorkspaceContext({ workspaceId });
 
   const { mutate: bulkUpdate } = useBulkUpdateTasks();
 
@@ -118,7 +124,7 @@ export const TaskViewSwitcher = ({ hideProjectFilter }: TaskViewSwitcherProps) =
             >
               Calendar
             </TabsTrigger>
-            {canManageSprints && (
+            {isReady && !isCollege && canManageSprints && (
               <TabsTrigger
                 className="h-8 w-full lg:w-auto"
                 value="sprints"
@@ -156,9 +162,11 @@ export const TaskViewSwitcher = ({ hideProjectFilter }: TaskViewSwitcherProps) =
             <TabsContent value="calendar" className="mt-0 h-full pb-4">
               <DataCalendar data={tasks?.documents ?? []} />
             </TabsContent>
-            <TabsContent value="sprints" className="mt-0">
-              <SprintList projectId={paramProjectId || projectId} />
-            </TabsContent>  
+            {isReady && !isCollege && (
+              <TabsContent value="sprints" className="mt-0">
+                <SprintList projectId={paramProjectId || projectId} />
+              </TabsContent>
+            )}
           </>
         )}
       </div>

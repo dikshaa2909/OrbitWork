@@ -5,11 +5,10 @@ import Link from "next/link";
 import { ArrowLeft, ShieldAlert } from "lucide-react";
 
 import { useWorkspaceId } from "@/features/workspaces/hooks/use-workspace-id";
-import { useCurrentMember } from "@/features/members/api/use-current-member";
+import { useWorkspaceBootstrap } from "@/features/workspaces/api/use-workspace-bootstrap";
 import { MemberRole } from "@/features/members/types";
 import { Button } from "@/components/ui/button";
 import { PERMISSIONS_CATALOG } from "@/lib/permissions/catalog";
-import { useGetEffectivePermissions } from "@/features/roles/api/use-get-effective-permissions";
 import { usePreviewRole } from "./use-preview-role";
 import { RequestAccessDialog } from "@/features/access-requests/components/request-access-dialog";
 
@@ -54,6 +53,7 @@ export interface UsePermissionsResult {
   role: MemberRole | undefined;
   memberId: string | undefined;
   isLoading: boolean;
+  isReady: boolean;
   can: (action: string, context?: PermissionContext) => boolean;
   getDeniedReason: (action: string) => string;
   canDeleteWorkspace: boolean;
@@ -90,12 +90,31 @@ export function usePermissions(
 
   const { previewRoleId, previewRoleName, setPreviewRole, clearPreviewRole } = usePreviewRole();
 
-  const { data: member, isLoading: isMemberLoading } = useCurrentMember({ workspaceId });
-  const { data: effectiveData, isLoading: isPermsLoading } = useGetEffectivePermissions({
+  const {
+    data: bootstrap,
+    isLoading: isBootstrapLoading,
+    isFetched,
+    isPlaceholderData,
+  } = useWorkspaceBootstrap({
     workspaceId,
     projectId: projectIdOverride,
     previewRoleId: previewRoleId || undefined,
   });
+
+  const isContextReady = !workspaceId || (isFetched && !isPlaceholderData && !isBootstrapLoading);
+
+  const member = bootstrap?.member;
+  const effectiveData = useMemo(
+    () =>
+      bootstrap && isContextReady
+        ? {
+            permissions: bootstrap.permissions,
+            role: bootstrap.role,
+            isPreview: bootstrap.isPreview,
+          }
+        : undefined,
+    [bootstrap, isContextReady]
+  );
 
   const memberId = member?.$id || member?.id;
 
@@ -197,7 +216,8 @@ export function usePermissions(
   return {
     role,
     memberId,
-    isLoading: isMemberLoading || (!!workspaceId && isPermsLoading && !effectiveData),
+    isLoading: !!workspaceId && !isContextReady,
+    isReady: isContextReady,
     can,
     getDeniedReason: (action: string) => getPermissionDeniedReason(action),
     canDeleteWorkspace: can("workspace:delete"),
@@ -243,9 +263,9 @@ export const Can: React.FC<CanProps> = ({
   fallback = null,
   children,
 }) => {
-  const { can, isLoading } = usePermissions(workspaceId, projectId);
+  const { can, isReady } = usePermissions(workspaceId, projectId);
 
-  if (isLoading) {
+  if (!isReady) {
     return null;
   }
 
@@ -271,10 +291,10 @@ export const PermissionGuard: React.FC<PermissionGuardProps> = ({
 }) => {
   const routeWorkspaceId = useWorkspaceId();
   const workspaceId = workspaceIdProp || routeWorkspaceId;
-  const { can, isLoading, role } = usePermissions(workspaceId, projectId);
+  const { can, isReady, role } = usePermissions(workspaceId, projectId);
   const [requestOpen, setRequestOpen] = React.useState(false);
 
-  if (isLoading) {
+  if (!isReady) {
     return (
       <div className="flex h-[50vh] items-center justify-center">
         <div className="size-6 animate-spin rounded-full border-2 border-primary border-t-transparent" />

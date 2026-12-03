@@ -9,6 +9,7 @@ import {
 import { KanbanCard } from "./kanban-card";
 import { KanbanColumnHeader } from "./kanban-column-header";
 import { usePermissions } from "@/hooks/use-permissions";
+import { useWorkspaceContext } from "@/hooks/use-workspace-context";
 
 import { Task, TaskStatus } from "../types";
 
@@ -34,6 +35,8 @@ export const DataKanban = memo(({
   onChange,
 }: DataKanbanProps) => {
   const { canDragTask } = usePermissions();
+  const { isReady } = useWorkspaceContext();
+  const dragEnabled = isReady && canDragTask;
   const [tasks, setTasks] = useState<TasksState>(() => {
     const initialTasks: TasksState = {
       [TaskStatus.BACKLOG]: [],
@@ -75,6 +78,7 @@ export const DataKanban = memo(({
   }, [data]);
 
   const onDragEnd = useCallback((result: DropResult) => {
+    if (!dragEnabled) return;
     if (!result.destination) return;
 
     const { source, destination } = result;
@@ -152,7 +156,7 @@ export const DataKanban = memo(({
     });
 
     onChange(updatesPayload);
-  }, [onChange]);
+  }, [dragEnabled, onChange]);
 
   return (
     <DragDropContext onDragEnd={onDragEnd}>
@@ -176,7 +180,7 @@ export const DataKanban = memo(({
                         key={task.$id}
                         draggableId={task.$id}
                         index={index}
-                        isDragDisabled={!canDragTask}
+                        isDragDisabled={!dragEnabled}
                       >
                         {(provided) => (
                           <div

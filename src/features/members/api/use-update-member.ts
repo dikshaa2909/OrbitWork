@@ -29,6 +29,7 @@ export const useUpdateMember = () => {
       toast.success("Member updated");
       queryClient.invalidateQueries({ queryKey: ["members"] });
       queryClient.invalidateQueries({ queryKey: ["current-member"] });
+      queryClient.invalidateQueries({ queryKey: ["workspace-bootstrap"] });
       queryClient.invalidateQueries({ queryKey: ["workspaces"] });
     },
     onError: (error) => {

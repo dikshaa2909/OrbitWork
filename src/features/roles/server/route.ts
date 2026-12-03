@@ -3,7 +3,7 @@ import { z } from "zod";
 import { zValidator } from "@hono/zod-validator";
 
 import { ID, Query, createAdminClient } from "@/lib/supabase";
-import { sessionMiddleware } from "@/lib/session-middleware";
+import { withWorkspaceAuth } from "@/lib/auth-middleware";
 import {
   DATABASE_ID,
   MEMBERS_ID,
@@ -12,7 +12,7 @@ import {
   ROLES_ID,
 } from "@/config";
 import { can, getEffectivePermissions } from "@/lib/permissions/engine";
-import { getMemberPermissionProfile, logPermissionAudit } from "@/lib/permissions/server";
+import { logPermissionAudit } from "@/lib/permissions/server";
 import { HIERARCHY_LEVELS } from "@/lib/permissions/catalog";
 import {
   cloneRoleSchema,
@@ -25,17 +25,11 @@ const app = new Hono()
   // 1. List all roles for workspace with member counts & permissions
   .get(
     "/",
-    sessionMiddleware,
     zValidator("query", z.object({ workspaceId: z.string() })),
+    withWorkspaceAuth({ includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
       const { workspaceId } = c.req.valid("query");
-
-      const profile = await getMemberPermissionProfile(databases, workspaceId, user.$id);
-      if (!profile) {
-        return c.json({ error: "Unauthorized" }, 401);
-      }
 
       // Fetch all roles for workspace
       let roles: Role[] = [];
@@ -93,7 +87,6 @@ const app = new Hono()
   // 2. Get current user's effective permissions (supports previewRoleId)
   .get(
     "/effective",
-    sessionMiddleware,
     zValidator(
       "query",
       z.object({
@@ -102,20 +95,19 @@ const app = new Hono()
         previewRoleId: z.string().optional(),
       })
     ),
+    withWorkspaceAuth({ includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
+      const profile = c.get("permissionProfile");
       const { workspaceId, projectId, previewRoleId } = c.req.valid("query");
-
-      const profile = await getMemberPermissionProfile(databases, workspaceId, user.$id);
-      if (!profile) {
-        return c.json({ error: "Unauthorized" }, 401);
-      }
 
       // If previewing as a role, only allow if actor is Admin or Owner
       if (previewRoleId && (profile.role.level <= HIERARCHY_LEVELS.ADMIN || profile.role.name.toLowerCase() === "owner")) {
         try {
           const previewRoleDoc = await databases.getDocument<Role>(DATABASE_ID, ROLES_ID, previewRoleId);
+          if (previewRoleDoc.workspaceId !== workspaceId) {
+            throw new Error("Cross-workspace preview forbidden");
+          }
           const permsDocs = await databases.listDocuments<{ permissionKey: string; allowed: boolean }>(
             DATABASE_ID,
             ROLE_PERMISSIONS_ID,
@@ -159,17 +151,12 @@ const app = new Hono()
   // 3. Create Custom Role
   .post(
     "/",
-    sessionMiddleware,
     zValidator("json", createRoleSchema),
+    withWorkspaceAuth({ includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
+      const profile = c.get("permissionProfile");
       const { workspaceId, name, description, color, level, permissions } = c.req.valid("json");
-
-      const profile = await getMemberPermissionProfile(databases, workspaceId, user.$id);
-      if (!profile) {
-        return c.json({ error: "Unauthorized" }, 401);
-      }
 
       // Check roles:manage permission and anti-escalation
       const isAllowed = can(profile, "roles:manage", {
@@ -226,20 +213,14 @@ const app = new Hono()
   // 4. Update Role Details & Permissions
   .patch(
     "/:roleId",
-    sessionMiddleware,
     zValidator("json", updateRoleSchema),
+    withWorkspaceAuth({ resource: "role", includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
+      const profile = c.get("permissionProfile");
+      const existingRole = c.get("resolvedResource") as Role;
       const { roleId } = c.req.param();
       const { name, description, color, level, permissions } = c.req.valid("json");
-
-      const existingRole = await databases.getDocument<Role>(DATABASE_ID, ROLES_ID, roleId);
-      const profile = await getMemberPermissionProfile(databases, existingRole.workspaceId, user.$id);
-
-      if (!profile) {
-        return c.json({ error: "Unauthorized" }, 401);
-      }
 
       // Cannot modify Owner role unless actor is Owner
       if (existingRole.level === HIERARCHY_LEVELS.OWNER && profile.role.level !== HIERARCHY_LEVELS.OWNER) {
@@ -309,20 +290,14 @@ const app = new Hono()
   // 5. Delete Custom Role (requires member reassignment if members exist)
   .delete(
     "/:roleId",
-    sessionMiddleware,
     zValidator("query", z.object({ reassignToRoleId: z.string().optional() })),
+    withWorkspaceAuth({ resource: "role", includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
+      const profile = c.get("permissionProfile");
+      const existingRole = c.get("resolvedResource") as Role;
       const { roleId } = c.req.param();
       const { reassignToRoleId } = c.req.valid("query");
-
-      const existingRole = await databases.getDocument<Role>(DATABASE_ID, ROLES_ID, roleId);
-      const profile = await getMemberPermissionProfile(databases, existingRole.workspaceId, user.$id);
-
-      if (!profile) {
-        return c.json({ error: "Unauthorized" }, 401);
-      }
 
       // System roles cannot be deleted
       if (existingRole.isSystem) {
@@ -352,6 +327,13 @@ const app = new Hono()
             },
             400
           );
+        }
+
+        const replacementRole = await databases
+          .getDocument<Role>(DATABASE_ID, ROLES_ID, reassignToRoleId)
+          .catch(() => null);
+        if (!replacementRole || replacementRole.workspaceId !== existingRole.workspaceId) {
+          return c.json({ error: "Replacement role does not belong to this workspace" }, 400);
         }
 
         // Reassign members
@@ -392,19 +374,17 @@ const app = new Hono()
   // 6. Clone Role
   .post(
     "/:roleId/clone",
-    sessionMiddleware,
     zValidator("json", cloneRoleSchema),
+    withWorkspaceAuth({ resource: "role", includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
+      const profile = c.get("permissionProfile");
+      const existingRole = c.get("resolvedResource") as Role;
       const { roleId } = c.req.param();
       const { name } = c.req.valid("json");
 
-      const existingRole = await databases.getDocument<Role>(DATABASE_ID, ROLES_ID, roleId);
-      const profile = await getMemberPermissionProfile(databases, existingRole.workspaceId, user.$id);
-
-      if (!profile || !can(profile, "roles:manage")) {
-        return c.json({ error: "Unauthorized" }, 401);
+      if (!can(profile, "roles:manage")) {
+        return c.json({ error: "Forbidden" }, 403);
       }
 
       // Fetch source permissions
@@ -439,16 +419,15 @@ const app = new Hono()
   // 7. Audit Log History
   .get(
     "/audit",
-    sessionMiddleware,
     zValidator("query", z.object({ workspaceId: z.string(), limit: z.string().optional() })),
+    withWorkspaceAuth({ includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
+      const profile = c.get("permissionProfile");
       const { users } = await createAdminClient();
       const { workspaceId, limit } = c.req.valid("query");
 
-      const profile = await getMemberPermissionProfile(databases, workspaceId, user.$id);
-      if (!profile || !can(profile, "audit:view")) {
+      if (!can(profile, "audit:view")) {
         return c.json({ error: "Forbidden: requires audit:view permission" }, 403);
       }
 

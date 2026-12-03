@@ -11,8 +11,7 @@ import { MemberAvatar } from "@/features/members/components/member-avatar";
 import { DottedSeparator } from "@/components/dotted-separator";
 import { RichTextViewer } from "@/components/editor/rich-text-viewer";
 import { useWorkspaceId } from "@/features/workspaces/hooks/use-workspace-id";
-import { useGetWorkspace } from "@/features/workspaces/api/use-get-workspace";
-import { useCollegePersona } from "@/features/college/hooks/use-college-persona";
+import { useWorkspaceContext } from "@/hooks/use-workspace-context";
 
 const RichTextEditor = dynamic(
   () =>
@@ -40,22 +39,21 @@ interface TaskCommentsProps {
 export const TaskComments = ({ taskId }: TaskCommentsProps) => {
   const [content, setContent] = useState("");
   const workspaceId = useWorkspaceId();
-  const { data: workspace } = useGetWorkspace({ workspaceId });
+  const { isReady, isCollege, isHod, isGuide, isStudent, isTeamLead } = useWorkspaceContext({ workspaceId });
   const { can, canComment: canCommentFromPerms, role } = usePermissions(workspaceId);
-  const { isHod, isGuide, isStudent, isTeamLead } = useCollegePersona(workspaceId);
   const { data, isLoading } = useGetComments({ taskId });
   const { mutate: createComment, isPending } = useCreateComment();
 
-  const isCollege = workspace?.type === "COLLEGE";
-  const isCollegeMember = isCollege && (isGuide || isHod || isStudent || isTeamLead);
+  const isCollegeMember = isReady && isCollege && (isGuide || isHod || isStudent || isTeamLead);
 
   // Faculty Guide, HOD, Lead, Student or anyone with comment permission can write comments
   const canComment =
-    canCommentFromPerms ||
-    can("comments:create") ||
-    can("tasks:comments.create") ||
-    can("comment") ||
-    isCollegeMember;
+    isReady &&
+    (canCommentFromPerms ||
+      can("comments:create") ||
+      can("tasks:comments.create") ||
+      can("comment") ||
+      isCollegeMember);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();

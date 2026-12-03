@@ -25,6 +25,7 @@ export const useAssignProjectMember = () => {
       toast.success("Project role assigned");
       queryClient.invalidateQueries({ queryKey: ["project-members", param.projectId] });
       queryClient.invalidateQueries({ queryKey: ["effective-permissions"] });
+      queryClient.invalidateQueries({ queryKey: ["workspace-bootstrap"] });
     },
     onError: (error) => {
       toast.error(error.message || "Failed to assign project role");

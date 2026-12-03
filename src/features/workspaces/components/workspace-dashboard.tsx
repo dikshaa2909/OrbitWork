@@ -1,20 +1,31 @@
 "use client";
 
 import React from "react";
+import dynamic from "next/dynamic";
 import { useWorkspaceId } from "@/features/workspaces/hooks/use-workspace-id";
-import { useGetWorkspace } from "@/features/workspaces/api/use-get-workspace";
-import { useCurrentMember } from "@/features/members/api/use-current-member";
+import { useWorkspaceContext } from "@/hooks/use-workspace-context";
 import { useGetWorkspaceAnalytics } from "@/features/workspaces/api/use-get-workspace-analytics";
 import { useGetTasks } from "@/features/tasks/api/use-get-tasks";
 import { useGetProjects } from "@/features/projects/api/use-get-projects";
 import { useGetMembers } from "@/features/members/api/use-get-members";
-import { useCollegePersona } from "@/features/college/hooks/use-college-persona";
-
 import { DashboardSkeleton } from "./dashboard-skeleton";
-import { StartupDashboardView } from "./dashboard/startup-dashboard-view";
-import { CollegeHodDashboardView } from "./dashboard/college-hod-dashboard-view";
-import { CollegeGuideDashboardView } from "./dashboard/college-guide-dashboard-view";
-import { CollegeStudentDashboardView } from "./dashboard/college-student-dashboard-view";
+
+const StartupDashboardView = dynamic(
+  () => import("./dashboard/startup-dashboard-view").then((m) => m.StartupDashboardView),
+  { loading: () => <DashboardSkeleton />, ssr: false }
+);
+const CollegeHodDashboardView = dynamic(
+  () => import("./dashboard/college-hod-dashboard-view").then((m) => m.CollegeHodDashboardView),
+  { loading: () => <DashboardSkeleton />, ssr: false }
+);
+const CollegeGuideDashboardView = dynamic(
+  () => import("./dashboard/college-guide-dashboard-view").then((m) => m.CollegeGuideDashboardView),
+  { loading: () => <DashboardSkeleton />, ssr: false }
+);
+const CollegeStudentDashboardView = dynamic(
+  () => import("./dashboard/college-student-dashboard-view").then((m) => m.CollegeStudentDashboardView),
+  { loading: () => <DashboardSkeleton />, ssr: false }
+);
 
 export { DashboardSkeleton } from "./dashboard-skeleton";
 
@@ -61,23 +72,23 @@ export const WorkspaceDashboard: React.FC<WorkspaceDashboardProps> = ({
   const currentWorkspaceId = useWorkspaceId();
   const workspaceId = workspaceIdProp || currentWorkspaceId;
 
-  const { data: workspace, isLoading: isWorkspaceLoading } = useGetWorkspace({ workspaceId });
-  const { isLoading: isMemberLoading } = useCurrentMember({ workspaceId });
   const {
+    workspace,
+    isReady,
+    isCollege,
     isHod,
     isGuide,
     isStudent,
     isTeamLead,
-    isLoading: isPersonaLoading,
-  } = useCollegePersona(workspaceId);
+  } = useWorkspaceContext({ workspaceId });
 
-  // 1. Explicit Render Barrier: Prevent partial layouts or role flashes while settling
-  if (isWorkspaceLoading || isPersonaLoading || isMemberLoading || !workspace) {
+  // 1. Explicit Render Barrier: Prevent partial layouts or role flashes while bootstrap settles
+  if (!isReady || !workspace) {
     return <DashboardSkeleton />;
   }
 
-  // 2. Startup Workspace Mode
-  if (workspace.type === "STARTUP") {
+  // 2. Startup / Default Corporate Workspace Mode
+  if (!isCollege) {
     return <StartupDashboardContainer workspaceId={workspaceId} />;
   }
 

@@ -2,13 +2,14 @@ import { Hono, Context } from "hono";
 import { z } from "zod";
 import { zValidator } from "@hono/zod-validator";
 
-import { sessionMiddleware } from "@/lib/session-middleware";
+import { withWorkspaceAuth } from "@/lib/auth-middleware";
 import {
   DATABASE_ID,
   CHANNELS_ID,
   CHANNEL_MEMBERS_ID,
   MESSAGES_ID,
   MESSAGE_REACTIONS_ID,
+  PROJECTS_ID,
   TASKS_ID,
   MEMBERS_ID,
   ROLES_ID,
@@ -18,7 +19,6 @@ import {
 } from "@/config";
 import { ID, Query, getAdminDatabases } from "@/lib/supabase";
 import { can } from "@/lib/permissions/engine";
-import { getMemberPermissionProfile } from "@/lib/permissions/server";
 import {
   createChannelSchema,
   createMessageSchema,
@@ -45,26 +45,17 @@ const app = new Hono()
   // ===========================================================================
   .get(
     "/channels",
-    sessionMiddleware,
     zValidator(
       "query",
       z.object({
         workspaceId: z.string().trim().min(1),
       })
     ),
+    withWorkspaceAuth({ includeCollegePersona: false }),
     async (c) => {
       const user = c.get("user");
-      const databases = c.get("databases");
+      const profile = c.get("permissionProfile");
       const { workspaceId } = c.req.valid("query");
-
-      const profile = await getMemberPermissionProfile(
-        databases,
-        workspaceId,
-        user.$id
-      );
-      if (!profile) {
-        return c.json({ error: "Unauthorized" }, 401);
-      }
 
       const adminDatabases = getAdminDatabases("chat:list-channels");
 
@@ -229,11 +220,12 @@ const app = new Hono()
   // ===========================================================================
   .post(
     "/channels",
-    sessionMiddleware,
     zValidator("json", createChannelSchema),
+    withWorkspaceAuth({ includeCollegePersona: false }),
     async (c) => {
       const user = c.get("user");
       const databases = c.get("databases");
+      const profile = c.get("permissionProfile");
       const {
         workspaceId,
         type,
@@ -244,14 +236,8 @@ const app = new Hono()
         recipientMemberId,
       } = c.req.valid("json");
 
-      const profile = await getMemberPermissionProfile(
-        databases,
-        workspaceId,
-        user.$id
-      );
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
-
       // Permission checks
+      let resolvedRecipientUserId = recipientMemberId;
       if (type === "DM") {
         if (!can(profile, "chat:dm")) {
           return deny(c, "chat:dm");
@@ -262,6 +248,31 @@ const app = new Hono()
             400
           );
         }
+        // Verify DM recipient belongs to the same workspace (accepts userId or public.members.id)
+        const matchingByUser = await databases.listDocuments<{ userId: string }>(
+          DATABASE_ID,
+          MEMBERS_ID,
+          [
+            Query.equal("workspaceId", workspaceId),
+            Query.equal("userId", recipientMemberId),
+            Query.limit(1),
+          ]
+        );
+        if (matchingByUser.documents.length > 0) {
+          resolvedRecipientUserId = matchingByUser.documents[0].userId;
+        } else {
+          const matchingByMember = await databases
+            .getDocument<{ userId: string; workspaceId: string }>(
+              DATABASE_ID,
+              MEMBERS_ID,
+              recipientMemberId
+            )
+            .catch(() => null);
+          if (!matchingByMember || matchingByMember.workspaceId !== workspaceId) {
+            return c.json({ error: "DM recipient does not belong to this workspace" }, 400);
+          }
+          resolvedRecipientUserId = matchingByMember.userId;
+        }
       } else {
         if (!can(profile, "chat:channels.create")) {
           return deny(c, "chat:channels.create");
@@ -271,7 +282,7 @@ const app = new Hono()
       const adminDatabases = getAdminDatabases("chat:create-channel");
 
       // Check if DM already exists between these 2 users (batch lookup)
-      if (type === "DM" && recipientMemberId) {
+      if (type === "DM" && resolvedRecipientUserId) {
         const myDMs = await adminDatabases.listDocuments<ChannelMember>(
           DATABASE_ID,
           CHANNEL_MEMBERS_ID,
@@ -285,7 +296,7 @@ const app = new Hono()
             DATABASE_ID,
             CHANNEL_MEMBERS_ID,
             [
-              Query.equal("member_id", recipientMemberId),
+              Query.equal("member_id", resolvedRecipientUserId),
               Query.contains("channel_id", myChannelIds),
             ]
           );
@@ -337,15 +348,15 @@ const app = new Hono()
         }
       );
 
-      // If DM, add recipient as MEMBER
-      if (type === "DM" && recipientMemberId) {
+      // If DM, add recipient as MEMBER (channel_members.member_id uses auth.users.id)
+      if (type === "DM" && resolvedRecipientUserId) {
         await adminDatabases.createDocument<ChannelMember>(
           DATABASE_ID,
           CHANNEL_MEMBERS_ID,
           ID.unique(),
           {
             channel_id: channelId,
-            member_id: recipientMemberId,
+            member_id: resolvedRecipientUserId,
             role: "MEMBER",
             joined_at: new Date().toISOString(),
           }
@@ -361,7 +372,6 @@ const app = new Hono()
   // ===========================================================================
   .get(
     "/channels/:channelId/messages",
-    sessionMiddleware,
     zValidator(
       "query",
       z.object({
@@ -369,29 +379,15 @@ const app = new Hono()
         parentMessageId: z.string().optional(),
       })
     ),
+    withWorkspaceAuth({ resource: "channel", includeCollegePersona: false }),
     async (c) => {
       const user = c.get("user");
-      const databases = c.get("databases");
+      const channel = c.get("resolvedResource") as Channel;
+      const profile = c.get("permissionProfile");
       const { channelId } = c.req.param();
       const { limit, parentMessageId } = c.req.valid("query");
 
       const adminDatabases = getAdminDatabases("chat:get-messages");
-
-      const channel = await adminDatabases
-        .getDocument<Channel>(DATABASE_ID, CHANNELS_ID, channelId)
-        .catch(() => null);
-
-      if (!channel) {
-        return c.json({ error: "Channel not found" }, 404);
-      }
-
-      // Authorization verification
-      const profile = await getMemberPermissionProfile(
-        databases,
-        channel.workspace_id,
-        user.$id
-      );
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
 
       const membership = await adminDatabases.listDocuments<ChannelMember>(
         DATABASE_ID,
@@ -619,28 +615,15 @@ const app = new Hono()
   // ===========================================================================
   .post(
     "/channels/:channelId/messages",
-    sessionMiddleware,
     zValidator("json", createMessageSchema),
+    withWorkspaceAuth({ resource: "channel", includeCollegePersona: false }),
     async (c) => {
       const user = c.get("user");
-      const databases = c.get("databases");
+      const channel = c.get("resolvedResource") as Channel;
       const { channelId } = c.req.param();
       const { body, parentMessageId, taskId } = c.req.valid("json");
 
       const adminDatabases = getAdminDatabases("chat:create-message");
-
-      const channel = await adminDatabases
-        .getDocument<Channel>(DATABASE_ID, CHANNELS_ID, channelId)
-        .catch(() => null);
-
-      if (!channel) return c.json({ error: "Channel not found" }, 404);
-
-      const profile = await getMemberPermissionProfile(
-        databases,
-        channel.workspace_id,
-        user.$id
-      );
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
 
       // Check membership
       const membership = await adminDatabases.listDocuments<ChannelMember>(
@@ -709,8 +692,23 @@ const app = new Hono()
   // ===========================================================================
   .post(
     "/messages/:messageId/reactions",
-    sessionMiddleware,
     zValidator("json", toggleReactionSchema),
+    withWorkspaceAuth({
+      includeCollegePersona: false,
+      resolveWorkspaceId: async (c) => {
+        const messageId = c.req.param("messageId");
+        if (!messageId) return undefined;
+        const adminDb = getAdminDatabases("chat:reaction-ws");
+        const msg = await adminDb
+          .getDocument<Message>(DATABASE_ID, MESSAGES_ID, messageId)
+          .catch(() => null);
+        if (!msg) return undefined;
+        const ch = await adminDb
+          .getDocument<Channel>(DATABASE_ID, CHANNELS_ID, msg.channel_id)
+          .catch(() => null);
+        return ch?.workspace_id;
+      },
+    }),
     async (c) => {
       const user = c.get("user");
       const { messageId } = c.req.param();
@@ -769,7 +767,6 @@ const app = new Hono()
   // ===========================================================================
   .post(
     "/messages/:messageId/convert-to-task",
-    sessionMiddleware,
     zValidator(
       "json",
       z.object({
@@ -777,9 +774,26 @@ const app = new Hono()
         title: z.string().optional(),
       })
     ),
+    withWorkspaceAuth({
+      includeCollegePersona: false,
+      resolveWorkspaceId: async (c) => {
+        const messageId = c.req.param("messageId");
+        if (!messageId) return undefined;
+        const adminDb = getAdminDatabases("chat:convert-ws");
+        const msg = await adminDb
+          .getDocument<Message>(DATABASE_ID, MESSAGES_ID, messageId)
+          .catch(() => null);
+        if (!msg) return undefined;
+        const ch = await adminDb
+          .getDocument<Channel>(DATABASE_ID, CHANNELS_ID, msg.channel_id)
+          .catch(() => null);
+        return ch?.workspace_id;
+      },
+    }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
+      const workspaceId = c.get("workspaceId");
+      const profile = c.get("permissionProfile");
       const { messageId } = c.req.param();
       const { projectId, title } = c.req.valid("json");
 
@@ -791,24 +805,18 @@ const app = new Hono()
 
       if (!message) return c.json({ error: "Message not found" }, 404);
 
-      const channel = await adminDatabases.getDocument<Channel>(
-        DATABASE_ID,
-        CHANNELS_ID,
-        message.channel_id
-      );
-
-      const profile = await getMemberPermissionProfile(
-        databases,
-        channel.workspace_id,
-        user.$id
-      );
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
-
       if (!can(profile, "tasks:create", { projectId })) {
         return deny(c, "tasks:create");
       }
 
-      // Generate task from message
+      const targetProject = await databases
+        .getDocument<{ workspaceId: string }>(DATABASE_ID, PROJECTS_ID, projectId)
+        .catch(() => null);
+      if (!targetProject || targetProject.workspaceId !== workspaceId) {
+        return c.json({ error: "Project does not belong to this workspace" }, 400);
+      }
+
+      // Generate task from message (strictly write public.members.id TEXT for assigneeId & reporterId)
       const taskId = ID.unique();
       const taskName =
         title?.trim() ||
@@ -822,11 +830,12 @@ const app = new Hono()
         {
           id: taskId,
           name: taskName,
-          workspaceId: channel.workspace_id,
+          workspaceId,
           projectId,
           description: message.body,
           status: "TODO",
-          assigneeId: user.$id,
+          assigneeId: profile.id,
+          reporterId: profile.id,
           position: 1000,
           created_at: new Date().toISOString(),
           updated_at: new Date().toISOString(),

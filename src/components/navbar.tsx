@@ -5,8 +5,7 @@ import { usePathname } from "next/navigation";
 import dynamic from "next/dynamic";
 
 import { useWorkspaceId } from "@/features/workspaces/hooks/use-workspace-id";
-import { useGetWorkspace } from "@/features/workspaces/api/use-get-workspace";
-import { useCollegePersona } from "@/features/college/hooks/use-college-persona";
+import { useWorkspaceContext } from "@/hooks/use-workspace-context";
 
 import { UserButton } from "@/features/auth/components/user-button";
 import { NotificationBell } from "@/components/notification-bell";
@@ -55,16 +54,24 @@ const defaultMap = {
 export const Navbar = () => {
   const pathname = usePathname();
   const workspaceId = useWorkspaceId();
-  const { data: workspace } = useGetWorkspace({ workspaceId });
-  const { isHod, isGuide, isStudent, isTeamLead } = useCollegePersona(workspaceId);
-  const isCollege = workspace?.type === "COLLEGE";
+  const {
+    isReady,
+    isCollege,
+    isHod,
+    isGuide,
+    isStudent,
+    isTeamLead,
+  } = useWorkspaceContext({ workspaceId });
 
   const pathnameParts = pathname.split("/");
   const pathnameKey = pathnameParts[3] as keyof typeof pathnameMap;
 
   let { title, description } = pathnameMap[pathnameKey] || defaultMap;
 
-  if (!pathnameKey && isCollege) {
+  if (!pathnameKey && workspaceId && !isReady) {
+    title = "";
+    description = "";
+  } else if (!pathnameKey && isCollege) {
     if (isStudent || isTeamLead) {
       title = "My Project Workspace";
       description = "Track your tasks, submit deliverables, and collaborate with your guide";

@@ -31,6 +31,7 @@ export const useApproveAccessRequest = () => {
       toast.success("Access request approved");
       queryClient.invalidateQueries({ queryKey: ["access-requests"] });
       queryClient.invalidateQueries({ queryKey: ["effective-permissions"] });
+      queryClient.invalidateQueries({ queryKey: ["workspace-bootstrap"] });
       queryClient.invalidateQueries({ queryKey: ["notifications"] });
     },
     onError: (err: Error) => {

@@ -6,12 +6,11 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Plus, UserPlus } from "lucide-react";
 
 import { useWorkspaceId } from "@/features/workspaces/hooks/use-workspace-id";
-import { useGetWorkspace } from "@/features/workspaces/api/use-get-workspace";
+import { useWorkspaceBootstrap } from "@/features/workspaces/api/use-workspace-bootstrap";
 import { useGetWorkspaces } from "@/features/workspaces/api/use-get-workspaces";
 import { WorkspaceAvatar } from "@/features/workspaces/components/workspace-avatar";
 import { useCreateWorkspaceModal } from "@/features/workspaces/hooks/use-create-workspace-modal";
 import { usePermissions } from "@/hooks/use-permissions";
-import { useCollegePersona } from "@/features/college/hooks/use-college-persona";
 import { Badge } from "@/components/ui/badge";
 
 import {
@@ -28,11 +27,12 @@ export const WorkspaceSwitcher = () => {
   const router = useRouter();
   const queryClient = useQueryClient();
   const { data: workspaces } = useGetWorkspaces();
-  const { data: currentWorkspace } = useGetWorkspace({ workspaceId });
+  const { data: bootstrap } = useWorkspaceBootstrap({ workspaceId });
   const { open } = useCreateWorkspaceModal();
   const { role } = usePermissions(workspaceId);
+  const currentWorkspace = bootstrap?.workspace;
   const isCollege = currentWorkspace?.type === "COLLEGE";
-  const { badgeLabel: collegeBadge } = useCollegePersona(isCollege ? workspaceId : undefined);
+  const collegeBadge = bootstrap?.collegePersona?.badgeLabel;
 
   useEffect(() => {
     if (workspaceId) {

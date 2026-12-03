@@ -5,8 +5,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { useGetMembers } from "@/features/members/api/use-get-members";
 import { useGetProjects } from "@/features/projects/api/use-get-projects";
 import { useWorkspaceId } from "@/features/workspaces/hooks/use-workspace-id";
-import { useGetWorkspace } from "@/features/workspaces/api/use-get-workspace";
-import { useCollegePersona } from "@/features/college/hooks/use-college-persona";
+import { useWorkspaceContext } from "@/hooks/use-workspace-context";
 import { useGetStudentGroup } from "@/features/college/api/use-get-student-group";
 import { CreateTaskForm } from "./create-task-form";
 
@@ -19,14 +18,24 @@ export const CreateTaskFormWrapper = ({
 }: CreateTaskFormWrapperProps) => {
   const workspaceId = useWorkspaceId();
 
-  const { data: workspace, isLoading: isLoadingWorkspace } = useGetWorkspace({ workspaceId });
-  const { isStudent, isTeamLead, persona, team, isLoading: isLoadingPersona } = useCollegePersona(workspaceId);
-  const { data: studentGroup, isLoading: isLoadingStudentGroup } = useGetStudentGroup({ workspaceId });
-  const { data: projects, isLoading: isLoadingProjects } = useGetProjects({ workspaceId });
-  const { data: members, isLoading: isLoadingMembers } = useGetMembers({ workspaceId });
+  const {
+    isReady,
+    isCollege,
+    isStudent,
+    isTeamLead,
+    persona,
+    collegePersona,
+  } = useWorkspaceContext({ workspaceId });
+  const team = collegePersona?.team;
+  const isCollegeStudent =
+    isCollege && (isStudent || isTeamLead || persona === "STUDENT" || persona === "TEAM_LEAD");
 
-  const isCollege = workspace?.type === "COLLEGE";
-  const isCollegeStudent = isCollege && (isStudent || isTeamLead || persona === "STUDENT" || persona === "TEAM_LEAD");
+  const { data: studentGroup, isLoading: isLoadingStudentGroup } = useGetStudentGroup({ workspaceId });
+  const { data: projects, isLoading: isLoadingProjects } = useGetProjects({
+    workspaceId,
+    enabled: Boolean(workspaceId && isReady && !isCollegeStudent),
+  });
+  const { data: members, isLoading: isLoadingMembers } = useGetMembers({ workspaceId });
 
   // Project options
   const defaultProjectId = studentGroup?.team?.project_id || team?.projectId || projects?.documents[0]?.$id;
@@ -63,7 +72,7 @@ export const CreateTaskFormWrapper = ({
       }));
   }
 
-  const isLoading = isLoadingWorkspace || isLoadingPersona || (isCollegeStudent ? isLoadingStudentGroup : (isLoadingProjects || isLoadingMembers));
+  const isLoading = !isReady || (isCollegeStudent ? isLoadingStudentGroup : (isLoadingProjects || isLoadingMembers));
 
   if (isLoading) {
     return (

@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { z } from "zod";
 import { zValidator } from "@hono/zod-validator";
 import { sessionMiddleware } from "@/lib/session-middleware";
+import { withWorkspaceAuth } from "@/lib/auth-middleware";
 import { ID, Query, getAdminDatabases } from "@/lib/supabase";
 import {
   DATABASE_ID,
@@ -16,8 +17,8 @@ import {
   CHANNELS_ID,
   CHANNEL_MEMBERS_ID,
 } from "@/config";
-import { getMemberPermissionProfile } from "@/lib/permissions/server";
 import { can } from "@/lib/permissions/engine";
+import { promoteAcademicTeamLead } from "@/lib/college/team-lead";
 import type { InviteLink } from "@/features/access-requests/types";
 import { Workspace } from "@/features/workspaces/types";
 import { Member, MemberRole } from "@/features/members/types";
@@ -27,15 +28,13 @@ const app = new Hono()
   // ── LIST ────────────────────────────────────────────────────────────────
   .get(
     "/",
-    sessionMiddleware,
     zValidator("query", z.object({ workspaceId: z.string() })),
+    withWorkspaceAuth({ includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
+      const profile = c.get("permissionProfile");
       const { workspaceId } = c.req.valid("query");
 
-      const profile = await getMemberPermissionProfile(databases, workspaceId, user.$id);
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
       if (!can(profile, "invites:manage")) {
         return c.json({ error: "Forbidden", requiredPermission: "invites:manage", canRequest: true }, 403);
       }
@@ -51,7 +50,6 @@ const app = new Hono()
   // ── CREATE ──────────────────────────────────────────────────────────────
   .post(
     "/",
-    sessionMiddleware,
     zValidator(
       "json",
       z.object({
@@ -74,9 +72,10 @@ const app = new Hono()
         maxUses: z.number().int().positive().optional(),
       })
     ),
+    withWorkspaceAuth({ includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
+      const profile = c.get("permissionProfile");
       const {
         workspaceId,
         roleId,
@@ -87,9 +86,6 @@ const app = new Hono()
         expiresAt,
         maxUses,
       } = c.req.valid("json");
-
-      const profile = await getMemberPermissionProfile(databases, workspaceId, user.$id);
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
 
       const isOwner =
         profile.isWorkspaceOwner === true ||
@@ -116,14 +112,35 @@ const app = new Hono()
         return c.json({ error: "Forbidden", requiredPermission: "invites:manage", canRequest: true }, 403);
       }
 
-      // Anti-escalation: cannot create invite link for a role at or above actor's own level (unless owner)
+      // Anti-escalation & workspace-scoping checks
       if (!isOwner && roleId) {
         try {
-          const targetRole = await databases.getDocument<{ level: number }>(DATABASE_ID, ROLES_ID, roleId);
+          const targetRole = await databases.getDocument<{ level: number; workspaceId?: string }>(DATABASE_ID, ROLES_ID, roleId);
+          if (targetRole.workspaceId && targetRole.workspaceId !== workspaceId) {
+            return c.json({ error: "Role does not belong to this workspace" }, 400);
+          }
           if (targetRole.level <= profile.role.level) {
             return c.json({ error: "Cannot create invite link for a role at or above your own level" }, 403);
           }
         } catch { /* role not found */ }
+      }
+
+      if (academic_team_id) {
+        const team = await databases
+          .getDocument<{ workspace_id: string }>(DATABASE_ID, ACADEMIC_TEAMS_ID, academic_team_id)
+          .catch(() => null);
+        if (!team || team.workspace_id !== workspaceId) {
+          return c.json({ error: "Academic team does not belong to this workspace" }, 400);
+        }
+      }
+
+      if (batch_id) {
+        const batch = await databases
+          .getDocument<{ workspace_id: string }>(DATABASE_ID, BATCHES_ID, batch_id)
+          .catch(() => null);
+        if (!batch || batch.workspace_id !== workspaceId) {
+          return c.json({ error: "Batch does not belong to this workspace" }, 400);
+        }
       }
 
       const code = Math.random().toString(36).slice(2, 12).toUpperCase();
@@ -153,16 +170,19 @@ const app = new Hono()
   // ── REVOKE ───────────────────────────────────────────────────────────────
   .delete(
     "/:linkId",
-    sessionMiddleware,
-    zValidator("json", z.object({ workspaceId: z.string() })),
+    zValidator("json", z.object({ workspaceId: z.string().optional() }).optional()),
+    withWorkspaceAuth({ resource: "invite_link", includeCollegePersona: false }),
     async (c) => {
-      const user = c.get("user");
       const databases = c.get("databases");
+      const profile = c.get("permissionProfile");
+      const link = c.get("resolvedResource") as InviteLink & { workspaceId: string };
       const { linkId } = c.req.param();
-      const { workspaceId } = c.req.valid("json");
+      const body = c.req.valid("json");
 
-      const profile = await getMemberPermissionProfile(databases, workspaceId, user.$id);
-      if (!profile) return c.json({ error: "Unauthorized" }, 401);
+      if (body?.workspaceId && body.workspaceId !== link.workspaceId) {
+        return c.json({ error: "Forbidden: invite link belongs to another workspace" }, 403);
+      }
+
       if (!can(profile, "invites:manage")) {
         return c.json({ error: "Forbidden", requiredPermission: "invites:manage", canRequest: true }, 403);
       }
@@ -317,6 +337,12 @@ const app = new Hono()
         if (Array.isArray(rpcResult) && rpcResult.length > 0) {
           const res = rpcResult[0];
           if (res.success) {
+            if (res.target_role === "STUDENT_LEAD" && res.academic_team_id && res.member_id) {
+              await promoteAcademicTeamLead({
+                teamId: res.academic_team_id,
+                memberId: res.member_id,
+              });
+            }
             return c.json({
               data: {
                 workspaceId: res.workspace_id,
@@ -368,7 +394,7 @@ const app = new Hono()
         }
 
         const existingMember = existing.documents[0];
-        const existingMemberId = existingMember.id || (existingMember as unknown as { $id?: string }).$id;
+        const existingMemberId = existingMember.id || (existingMember as unknown as { $id?: string }).$id || "";
 
         // Check if already in this academic team
         const existingTeamMember = await adminDatabases.listDocuments<AcademicTeamMember>(
@@ -382,6 +408,12 @@ const app = new Hono()
         ).catch(() => ({ total: 0, documents: [] as AcademicTeamMember[] }));
 
         if (existingTeamMember.total > 0) {
+          if (link.target_role === "STUDENT_LEAD" && existingMemberId) {
+            await promoteAcademicTeamLead({
+              teamId: link.academic_team_id,
+              memberId: existingMemberId,
+            });
+          }
           return c.json({
             data: {
               workspaceId,
@@ -392,20 +424,27 @@ const app = new Hono()
           });
         }
 
-        // Add to academic team
-        await adminDatabases.createDocument(
-          DATABASE_ID,
-          ACADEMIC_TEAM_MEMBERS_ID,
-          ID.unique(),
-          {
-            team_id: link.academic_team_id,
-            member_id: existingMemberId,
-            role: link.target_role === "STUDENT_LEAD" ? "LEAD" : "MEMBER",
-            joined_at: new Date().toISOString(),
-          }
-        );
+        // Add to academic team & atomically sync lead_member_id if STUDENT_LEAD
+        if (link.target_role === "STUDENT_LEAD" && existingMemberId) {
+          await promoteAcademicTeamLead({
+            teamId: link.academic_team_id,
+            memberId: existingMemberId,
+          });
+        } else {
+          await adminDatabases.createDocument(
+            DATABASE_ID,
+            ACADEMIC_TEAM_MEMBERS_ID,
+            ID.unique(),
+            {
+              team_id: link.academic_team_id,
+              member_id: existingMemberId,
+              role: "MEMBER",
+              joined_at: new Date().toISOString(),
+            }
+          );
+        }
 
-        // Add to team chat channel if exists
+        // Add to team chat channel if exists (channel_members.member_id references auth.users.id)
         try {
           const channels = await adminDatabases.listDocuments<{ id: string; team_id?: string }>(
             DATABASE_ID,
@@ -416,15 +455,15 @@ const app = new Hono()
               Query.limit(1),
             ]
           );
-          if (channels.total > 0 && existingMemberId) {
+          if (channels.total > 0) {
             await adminDatabases.createDocument(
               DATABASE_ID,
               CHANNEL_MEMBERS_ID,
               ID.unique(),
               {
                 channel_id: channels.documents[0].id,
-                member_id: existingMemberId,
-                role: link.target_role === "STUDENT_LEAD" ? "ADMIN" : "MEMBER",
+                member_id: user.$id,
+                role: link.target_role === "STUDENT_LEAD" ? "MODERATOR" : "MEMBER",
                 joined_at: new Date().toISOString(),
               }
             );
@@ -510,22 +549,29 @@ const app = new Hono()
 
       const memberId = member.$id || member.id;
 
-      // If team-scoped, add to academic_team_members
+      // If team-scoped, add to academic_team_members and atomically sync lead_member_id if STUDENT_LEAD
       if (link.academic_team_id) {
-        try {
-          await adminDatabases.createDocument(
-            DATABASE_ID,
-            ACADEMIC_TEAM_MEMBERS_ID,
-            ID.unique(),
-            {
-              team_id: link.academic_team_id,
-              member_id: memberId,
-              role: link.target_role === "STUDENT_LEAD" ? "LEAD" : "MEMBER",
-              joined_at: new Date().toISOString(),
-            }
-          );
-        } catch {
-          // Ignore unique conflict
+        if (link.target_role === "STUDENT_LEAD") {
+          await promoteAcademicTeamLead({
+            teamId: link.academic_team_id,
+            memberId,
+          });
+        } else {
+          try {
+            await adminDatabases.createDocument(
+              DATABASE_ID,
+              ACADEMIC_TEAM_MEMBERS_ID,
+              ID.unique(),
+              {
+                team_id: link.academic_team_id,
+                member_id: memberId,
+                role: "MEMBER",
+                joined_at: new Date().toISOString(),
+              }
+            );
+          } catch {
+            // Ignore unique conflict
+          }
         }
 
         // Auto-join team's dedicated discussion channel

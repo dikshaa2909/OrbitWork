@@ -1,5 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
-import { client } from "@/lib/rpc";
+import { useWorkspaceBootstrap } from "@/features/workspaces/api/use-workspace-bootstrap";
 
 export interface AcademicTeamSummary {
   id: string;
@@ -29,26 +28,10 @@ interface UseGetCollegePersonaProps {
 }
 
 export const useGetCollegePersona = ({ workspaceId }: UseGetCollegePersonaProps = {}) => {
-  const query = useQuery({
-    enabled: !!workspaceId,
-    queryKey: ["college-persona", workspaceId],
-    queryFn: async () => {
-      if (!workspaceId) return null;
+  const query = useWorkspaceBootstrap({ workspaceId });
 
-      const response = await client.api.college.workspaces[":workspaceId"].persona.$get({
-        param: { workspaceId },
-      });
-
-      if (!response.ok) {
-        throw new Error("Failed to fetch college persona");
-      }
-
-      const { data } = await response.json();
-      return data as CollegePersonaResponse;
-    },
-    staleTime: 30_000,
-  });
-
-  return query;
+  return {
+    ...query,
+    data: (query.data?.collegePersona ?? null) as CollegePersonaResponse | null | undefined,
+  };
 };
-

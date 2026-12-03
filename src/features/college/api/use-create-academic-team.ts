@@ -44,6 +44,9 @@ export const useCreateAcademicTeam = () => {
       queryClient.invalidateQueries({
         queryKey: ["batch-overview"],
       });
+      queryClient.invalidateQueries({
+        queryKey: ["workspace-bootstrap"],
+      });
     },
     onError: (err) => {
       toast.error(err.message || "Failed to register team");

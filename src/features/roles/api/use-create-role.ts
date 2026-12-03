@@ -25,6 +25,7 @@ export const useCreateRole = () => {
       toast.success("Role created successfully");
       queryClient.invalidateQueries({ queryKey: ["roles"] });
       queryClient.invalidateQueries({ queryKey: ["effective-permissions"] });
+      queryClient.invalidateQueries({ queryKey: ["workspace-bootstrap"] });
       queryClient.invalidateQueries({ queryKey: ["role-audit-logs"] });
     },
     onError: (error) => {

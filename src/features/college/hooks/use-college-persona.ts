@@ -1,5 +1,4 @@
-import { useWorkspaceId } from "@/features/workspaces/hooks/use-workspace-id";
-import { useGetCollegePersona } from "../api/use-get-college-persona";
+import { useWorkspaceContext } from "@/hooks/use-workspace-context";
 
 export interface CollegePersonaHookResult {
   isHod: boolean;
@@ -26,24 +25,23 @@ export interface CollegePersonaHookResult {
 
 /**
  * True Role & Persona Resolution Hook for College Workspaces.
- * Single source of truth that guarantees strict role boundaries and eliminates Jira corporate labels.
+ * Thin compatibility facade backed directly by `useWorkspaceContext`.
  */
 export const useCollegePersona = (workspaceIdParam?: string): CollegePersonaHookResult => {
-  const currentWorkspaceId = useWorkspaceId();
-  const workspaceId = workspaceIdParam || currentWorkspaceId;
-
-  const { data, isLoading, refetch } = useGetCollegePersona({ workspaceId });
+  const { collegePersona, isLoading, refetch } = useWorkspaceContext({
+    workspaceId: workspaceIdParam,
+  });
 
   return {
-    isHod: Boolean(data?.isHod),
-    isGuide: Boolean(data?.isGuide),
-    isTeamLead: Boolean(data?.isTeamLead),
-    isStudent: Boolean(data?.isStudent),
-    persona: data?.persona ?? null,
-    badgeLabel: data?.badgeLabel ?? null,
-    teamId: data?.teamId ?? null,
-    team: data?.team ?? null,
-    guidedTeamsCount: data?.guidedTeamsCount ?? 0,
+    isHod: Boolean(collegePersona?.isHod),
+    isGuide: Boolean(collegePersona?.isGuide),
+    isTeamLead: Boolean(collegePersona?.isTeamLead),
+    isStudent: Boolean(collegePersona?.isStudent),
+    persona: collegePersona?.persona ?? null,
+    badgeLabel: collegePersona?.badgeLabel ?? null,
+    teamId: collegePersona?.teamId ?? null,
+    team: collegePersona?.team ?? null,
+    guidedTeamsCount: collegePersona?.guidedTeamsCount ?? 0,
     isLoading,
     refetch,
   };

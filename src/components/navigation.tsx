@@ -16,8 +16,7 @@ import { GoCheckCircle, GoCheckCircleFill, GoHome, GoHomeFill } from "react-icon
 
 import { useWorkspaceId } from "@/features/workspaces/hooks/use-workspace-id";
 import { usePermissions } from "@/hooks/use-permissions";
-import { useGetWorkspace } from "@/features/workspaces/api/use-get-workspace";
-import { useCollegePersona } from "@/features/college/hooks/use-college-persona";
+import { useWorkspaceContext } from "@/hooks/use-workspace-context";
 
 import { cn } from "@/lib/utils";
 
@@ -33,14 +32,20 @@ export const Navigation = () => {
   const workspaceId = useWorkspaceId();
   const pathname = usePathname();
   const searchParams = useSearchParams();
-  const { data: workspace, isLoading: isWorkspaceLoading } = useGetWorkspace({ workspaceId });
+  const {
+    workspace,
+    isReady,
+    isCollege,
+    isHod,
+    isGuide,
+    isTeamLead,
+    isStudent,
+  } = useWorkspaceContext({ workspaceId });
   const { canEditWorkspace, can } = usePermissions(workspaceId);
   const canManageRoles = can("roles:manage") || canEditWorkspace;
 
-  const { isHod, isGuide, isTeamLead, isStudent, isLoading: isPersonaLoading } = useCollegePersona(workspaceId);
-
-  // Synchronized Layout Barrier: Never render startup or HOD fallbacks while queries resolve
-  if (isWorkspaceLoading || isPersonaLoading || !workspace) {
+  // Synchronized Layout Barrier: Never render startup or HOD fallbacks while bootstrap resolves
+  if (!isReady || !workspace) {
     return (
       <div className="flex flex-col gap-y-2 py-1">
         {[1, 2, 3, 4].map((i) => (
@@ -52,8 +57,6 @@ export const Navigation = () => {
       </div>
     );
   }
-
-  const isCollege = workspace.type === "COLLEGE";
 
   // Dynamic routes based on workspace archetype & academic persona
   let activeRoutes: RouteItem[] = [];

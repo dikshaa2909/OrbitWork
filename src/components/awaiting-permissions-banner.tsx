@@ -4,8 +4,7 @@ import React, { useState } from "react";
 import { Info, Key, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { usePermissions } from "@/hooks/use-permissions";
-import { useGetWorkspace } from "@/features/workspaces/api/use-get-workspace";
-import { useCollegePersona } from "@/features/college/hooks/use-college-persona";
+import { useWorkspaceContext } from "@/hooks/use-workspace-context";
 import { RequestAccessDialog } from "@/features/access-requests/components/request-access-dialog";
 
 interface AwaitingPermissionsBannerProps {
@@ -15,15 +14,14 @@ interface AwaitingPermissionsBannerProps {
 export const AwaitingPermissionsBanner: React.FC<AwaitingPermissionsBannerProps> = ({
   workspaceId,
 }) => {
-  const { data: workspace, isLoading: isWorkspaceLoading } = useGetWorkspace({ workspaceId });
-  const { isHod, isGuide, isStudent, isTeamLead, isLoading: isPersonaLoading } = useCollegePersona(workspaceId);
+  const { workspace, collegePersona, isReady } = useWorkspaceContext({ workspaceId });
   const { isOwner, isAdmin, isPM, canCreateTask, canCreateProject, isLoading, role } =
     usePermissions(workspaceId);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [dismissed, setDismissed] = useState(false);
 
-  // Barrier: While any context queries are settling, do not render banner to prevent flash
-  if (isWorkspaceLoading || isPersonaLoading || isLoading || dismissed) {
+  // Barrier: While bootstrap settles, do not render banner to prevent flash
+  if (!isReady || isLoading || !workspace || dismissed) {
     return null;
   }
 
@@ -31,10 +29,10 @@ export const AwaitingPermissionsBanner: React.FC<AwaitingPermissionsBannerProps>
   if (
     workspace?.type === "COLLEGE" ||
     (workspace as unknown as { archetype?: string })?.archetype === "COLLEGE" ||
-    isHod ||
-    isGuide ||
-    isStudent ||
-    isTeamLead
+    collegePersona?.isHod ||
+    collegePersona?.isGuide ||
+    collegePersona?.isStudent ||
+    collegePersona?.isTeamLead
   ) {
     return null;
   }

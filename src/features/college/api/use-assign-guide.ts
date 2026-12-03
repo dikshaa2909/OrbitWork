@@ -33,6 +33,7 @@ export const useAssignGuide = () => {
     onSuccess: () => {
       toast.success("Faculty guide assigned");
       queryClient.invalidateQueries({ queryKey: ["college-teams"] });
+      queryClient.invalidateQueries({ queryKey: ["workspace-bootstrap"] });
     },
     onError: (err) => {
       toast.error(err.message || "Failed to assign guide");

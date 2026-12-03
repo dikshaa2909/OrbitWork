@@ -11,115 +11,157 @@ import {
   ROLES_ID,
   WORKSPACES_ID,
   ACADEMIC_TEAM_MEMBERS_ID,
+  ACADEMIC_TEAMS_ID,
 } from "@/config";
 import { Member } from "@/features/members/types";
-import { MemberPermissionProfile, RoleData, PermissionGrantData } from "./engine";
+import { Workspace } from "@/features/workspaces/types";
+import {
+  MemberPermissionProfile,
+  RoleData,
+  PermissionGrantData,
+  getEffectivePermissions,
+} from "./engine";
 import { HIERARCHY_LEVELS, SYSTEM_ROLE_TEMPLATES } from "./catalog";
 
+export interface ResolvedWorkspaceMemberProfile {
+  workspace: Workspace;
+  member: Member & { id: string; $id: string; roleName: string };
+  profile: MemberPermissionProfile;
+  effectivePermissions: Record<string, boolean>;
+}
+
 /**
- * Loads the complete permission profile for a member in a workspace.
+ * Loads the workspace, raw member record (public.members.id TEXT), complete permission profile,
+ * and serialized effective permissions map in parallel.
  */
-export async function getMemberPermissionProfile(
+export async function resolveWorkspaceMemberProfile(
   databases: Databases,
   workspaceId: string,
   userId: string
-): Promise<MemberPermissionProfile | null> {
+): Promise<ResolvedWorkspaceMemberProfile | null> {
   const adminDb = getAdminDatabases("permissions:profile");
 
   // 1. Fetch member and workspace in parallel (using admin client to prevent RLS denial during permission checks)
   const [members, ws] = await Promise.all([
-    adminDb.listDocuments<Member & { roleId?: string; reportsToId?: string | null }>(
-      DATABASE_ID,
-      MEMBERS_ID,
-      [
-        Query.equal("workspaceId", workspaceId),
-        Query.equal("userId", userId),
-        Query.limit(1),
-      ]
-    ).catch(() => databases.listDocuments<Member & { roleId?: string; reportsToId?: string | null }>(
-      DATABASE_ID,
-      MEMBERS_ID,
-      [
-        Query.equal("workspaceId", workspaceId),
-        Query.equal("userId", userId),
-        Query.limit(1),
-      ]
-    )),
-    adminDb.getDocument<{ userId?: string }>(
-      DATABASE_ID,
-      WORKSPACES_ID,
-      workspaceId
-    ).catch(() => null),
+    adminDb
+      .listDocuments<Member & { roleId?: string; reportsToId?: string | null }>(
+        DATABASE_ID,
+        MEMBERS_ID,
+        [
+          Query.equal("workspaceId", workspaceId),
+          Query.equal("userId", userId),
+          Query.limit(1),
+        ]
+      )
+      .catch(() =>
+        databases.listDocuments<Member & { roleId?: string; reportsToId?: string | null }>(
+          DATABASE_ID,
+          MEMBERS_ID,
+          [
+            Query.equal("workspaceId", workspaceId),
+            Query.equal("userId", userId),
+            Query.limit(1),
+          ]
+        )
+      ),
+    adminDb.getDocument<Workspace>(DATABASE_ID, WORKSPACES_ID, workspaceId).catch(() => null),
   ]);
 
-  if (members.total === 0) {
+  if (!ws || members.total === 0) {
     return null;
   }
 
-  const member = members.documents[0];
-  const memberId = member.$id || member.id;
-  const isWorkspaceOwner = ws?.userId === userId;
+  const rawMember = members.documents[0];
+  const memberId = rawMember.id || rawMember.$id;
+  const isWorkspaceOwner = ws.userId === userId;
+  const isCollegeWorkspace = ws.type === "COLLEGE";
   let roleData: RoleData;
 
-  // 2. Fetch role & role permissions in parallel
-  if (member.roleId) {
-    try {
-      const [roleDoc, permDocs] = await Promise.all([
-        adminDb.getDocument<RoleData & { $id: string }>(
-          DATABASE_ID,
-          ROLES_ID,
-          member.roleId
-        ),
-        adminDb.listDocuments<{ permissionKey: string; allowed: boolean }>(
-          DATABASE_ID,
-          ROLE_PERMISSIONS_ID,
-          [Query.equal("roleId", member.roleId), Query.equal("allowed", true)]
-        ),
-      ]);
+  // 2. Fetch role/permissions, team lead status, project overrides, and grants in parallel
+  const [roleAndPerms, leadCheck, projectMemberDocs, grantDocs] = await Promise.all([
+    rawMember.roleId
+      ? Promise.all([
+          adminDb
+            .getDocument<RoleData & { $id: string }>(DATABASE_ID, ROLES_ID, rawMember.roleId)
+            .catch(() => null),
+          adminDb
+            .listDocuments<{ permissionKey: string; allowed: boolean }>(
+              DATABASE_ID,
+              ROLE_PERMISSIONS_ID,
+              [Query.equal("roleId", rawMember.roleId), Query.equal("allowed", true)]
+            )
+            .catch(() => ({ documents: [] as Array<{ permissionKey: string; allowed: boolean }> })),
+        ])
+      : Promise.resolve(null),
+    isCollegeWorkspace
+      ? Promise.all([
+          adminDb
+            .listDocuments<{ id: string }>(DATABASE_ID, ACADEMIC_TEAMS_ID, [
+              Query.equal("lead_member_id", memberId),
+              Query.limit(1),
+            ])
+            .catch(() => ({ total: 0, documents: [] as Array<{ id: string }> })),
+          adminDb
+            .listDocuments<{ team_id: string; role: string }>(
+              DATABASE_ID,
+              ACADEMIC_TEAM_MEMBERS_ID,
+              [Query.equal("member_id", memberId), Query.equal("role", "LEAD"), Query.limit(1)]
+            )
+            .catch(() => ({ total: 0, documents: [] as Array<{ team_id: string; role: string }> })),
+        ])
+      : Promise.resolve(null),
+    adminDb
+      .listDocuments<{ projectId: string; roleId?: string | null }>(
+        DATABASE_ID,
+        PROJECT_MEMBERS_ID,
+        [Query.equal("memberId", memberId)]
+      )
+      .catch(() => ({
+        total: 0,
+        documents: [] as Array<{ projectId: string; roleId?: string | null }>,
+      })),
+    adminDb
+      .listDocuments<PermissionGrantData & { id?: string; $id?: string }>(
+        DATABASE_ID,
+        PERMISSION_GRANTS_ID,
+        [Query.equal("memberId", memberId), Query.equal("revoked", false)]
+      )
+      .catch(() => ({
+        total: 0,
+        documents: [] as Array<PermissionGrantData & { id?: string; $id?: string }>,
+      })),
+  ]);
 
-      const dbPermissions = permDocs.documents.map((p) => p.permissionKey);
+  if (roleAndPerms && roleAndPerms[0]) {
+    const [roleDoc, permDocs] = roleAndPerms;
+    const dbPermissions = permDocs.documents.map((p) => p.permissionKey);
 
-      // Merge system template permissions so newly added system keys (e.g. college:teams.create)
-      // are always available to Project Managers / Faculty Guides / Admins
-      const normalizedName = (roleDoc.name || "").toUpperCase().replace(/\s+/g, "_");
-      const systemTemplate =
-        SYSTEM_ROLE_TEMPLATES[normalizedName as keyof typeof SYSTEM_ROLE_TEMPLATES] ||
-        (roleDoc.level <= HIERARCHY_LEVELS.OWNER
-          ? SYSTEM_ROLE_TEMPLATES.OWNER
-          : roleDoc.level <= HIERARCHY_LEVELS.ADMIN
-          ? SYSTEM_ROLE_TEMPLATES.ADMIN
-          : roleDoc.level <= HIERARCHY_LEVELS.PROJECT_MANAGER
-          ? SYSTEM_ROLE_TEMPLATES.PROJECT_MANAGER
-          : null);
+    const normalizedName = (roleDoc.name || "").toUpperCase().replace(/\s+/g, "_");
+    const systemTemplate =
+      SYSTEM_ROLE_TEMPLATES[normalizedName as keyof typeof SYSTEM_ROLE_TEMPLATES] ||
+      (roleDoc.level <= HIERARCHY_LEVELS.OWNER
+        ? SYSTEM_ROLE_TEMPLATES.OWNER
+        : roleDoc.level <= HIERARCHY_LEVELS.ADMIN
+        ? SYSTEM_ROLE_TEMPLATES.ADMIN
+        : roleDoc.level <= HIERARCHY_LEVELS.PROJECT_MANAGER
+        ? SYSTEM_ROLE_TEMPLATES.PROJECT_MANAGER
+        : null);
 
-      const mergedPermissions = Array.from(
-        new Set([...dbPermissions, ...(systemTemplate?.permissions || [])])
-      );
+    const mergedPermissions = Array.from(
+      new Set([...dbPermissions, ...(systemTemplate?.permissions || [])])
+    );
 
-      roleData = {
-        id: roleDoc.$id || roleDoc.id,
-        name: roleDoc.name,
-        level: roleDoc.level ?? HIERARCHY_LEVELS.MEMBER,
-        isSystem: roleDoc.isSystem ?? false,
-        color: roleDoc.color || "#6366f1",
-        permissions: mergedPermissions,
-      };
-    } catch {
-      // Fallback to text role if role doc lookup fails
-      const fallbackTemplate =
-        SYSTEM_ROLE_TEMPLATES[member.role] || SYSTEM_ROLE_TEMPLATES.MEMBER;
-      roleData = {
-        name: fallbackTemplate.name,
-        level: fallbackTemplate.level,
-        isSystem: fallbackTemplate.isSystem,
-        color: fallbackTemplate.color,
-        permissions: fallbackTemplate.permissions,
-      };
-    }
+    roleData = {
+      id: roleDoc.$id || roleDoc.id,
+      name: roleDoc.name,
+      level: roleDoc.level ?? HIERARCHY_LEVELS.MEMBER,
+      isSystem: roleDoc.isSystem ?? false,
+      color: roleDoc.color || "#6366f1",
+      permissions: mergedPermissions,
+    };
   } else {
-    // Legacy fallback before 003 migration is run in Supabase
     const fallbackTemplate =
-      SYSTEM_ROLE_TEMPLATES[member.role] || SYSTEM_ROLE_TEMPLATES.MEMBER;
+      SYSTEM_ROLE_TEMPLATES[rawMember.role] || SYSTEM_ROLE_TEMPLATES.MEMBER;
     roleData = {
       name: fallbackTemplate.name,
       level: fallbackTemplate.level,
@@ -129,19 +171,28 @@ export async function getMemberPermissionProfile(
     };
   }
 
-  // 2b. Academic Team Lead elevation: If member is assigned as LEAD in academic_team_members,
-  // grant TEAM_LEAD permissions so they can create/assign group tasks
-  try {
-    const leadDocs = await adminDb.listDocuments<{ team_id: string; role: string }>(
-      DATABASE_ID,
-      ACADEMIC_TEAM_MEMBERS_ID,
-      [Query.equal("member_id", memberId), Query.equal("role", "LEAD"), Query.limit(1)]
-    );
-    if (leadDocs.total > 0 && roleData.level > HIERARCHY_LEVELS.TEAM_LEAD) {
+  // 2b. Academic Team Lead elevation (single source of truth: academic_teams.lead_member_id)
+  if (leadCheck && roleData.level > HIERARCHY_LEVELS.TEAM_LEAD) {
+    const [leadTeamsDoc, leadMemberDocs] = leadCheck;
+    let isOfficialLead = leadTeamsDoc.total > 0;
+    if (!isOfficialLead && leadMemberDocs.total > 0) {
+      const candidateTeam = await adminDb
+        .getDocument<{ lead_member_id?: string | null }>(
+          DATABASE_ID,
+          ACADEMIC_TEAMS_ID,
+          leadMemberDocs.documents[0].team_id
+        )
+        .catch(() => null);
+      isOfficialLead = !candidateTeam?.lead_member_id || candidateTeam.lead_member_id === memberId;
+    }
+
+    if (isOfficialLead) {
       const leadTemplate = SYSTEM_ROLE_TEMPLATES.TEAM_LEAD;
       const existingPerms = Array.isArray(roleData.permissions)
         ? roleData.permissions
-        : Object.keys(roleData.permissions).filter((k) => (roleData.permissions as Record<string, boolean>)[k]);
+        : Object.keys(roleData.permissions).filter(
+            (k) => (roleData.permissions as Record<string, boolean>)[k]
+          );
       roleData = {
         name: "Team Lead",
         level: HIERARCHY_LEVELS.TEAM_LEAD,
@@ -150,32 +201,13 @@ export async function getMemberPermissionProfile(
         permissions: Array.from(new Set([...existingPerms, ...leadTemplate.permissions])),
       };
     }
-  } catch {
-    // Non-college workspace or table not queried
   }
-
-  // 3 & 4. Fetch project overrides and temporary grants in parallel
-  const [projectMemberDocs, grantDocs] = await Promise.all([
-    adminDb.listDocuments<{
-      projectId: string;
-      roleId?: string | null;
-    }>(DATABASE_ID, PROJECT_MEMBERS_ID, [
-      Query.equal("memberId", memberId),
-    ]).catch(() => ({ total: 0, documents: [] as Array<{ projectId: string; roleId?: string | null }> })),
-    adminDb.listDocuments<PermissionGrantData & { id?: string; $id?: string }>(
-      DATABASE_ID,
-      PERMISSION_GRANTS_ID,
-      [
-        Query.equal("memberId", memberId),
-        Query.equal("revoked", false),
-      ]
-    ).catch(() => ({ total: 0, documents: [] as Array<PermissionGrantData & { id?: string; $id?: string }> })),
-  ]);
 
   const projectOverrides: Record<string, RoleData> = {};
   if (projectMemberDocs.documents.length > 0) {
-    for (const pm of projectMemberDocs.documents) {
-      if (pm.roleId) {
+    await Promise.all(
+      projectMemberDocs.documents.map(async (pm) => {
+        if (!pm.roleId) return;
         try {
           const [overrideRole, overridePerms] = await Promise.all([
             databases.getDocument<RoleData & { $id: string }>(
@@ -201,15 +233,16 @@ export async function getMemberPermissionProfile(
         } catch {
           // ignore override lookup failure
         }
-      }
-    }
+      })
+    );
   }
 
   const grants: PermissionGrantData[] = [];
   const now = new Date();
   for (const doc of grantDocs.documents) {
     if (doc.expiresAt && new Date(doc.expiresAt) <= now) continue;
-    if (doc.usesRemaining !== undefined && doc.usesRemaining !== null && doc.usesRemaining <= 0) continue;
+    if (doc.usesRemaining !== undefined && doc.usesRemaining !== null && doc.usesRemaining <= 0)
+      continue;
     grants.push({
       id: doc.$id || doc.id,
       permissionKey: doc.permissionKey,
@@ -222,17 +255,43 @@ export async function getMemberPermissionProfile(
     });
   }
 
-  return {
+  const profile: MemberPermissionProfile = {
     id: memberId,
-    userId: member.userId,
-    workspaceId: member.workspaceId,
+    userId: rawMember.userId,
+    workspaceId: rawMember.workspaceId,
     isWorkspaceOwner,
-    roleId: member.roleId,
-    reportsToId: member.reportsToId || null,
+    roleId: rawMember.roleId,
+    reportsToId: rawMember.reportsToId || null,
     role: roleData,
     projectOverrides,
     grants,
   };
+
+  const member: Member & { id: string; $id: string; roleName: string } = {
+    ...rawMember,
+    id: memberId,
+    $id: memberId,
+    roleName: roleData.name || (rawMember.role as string),
+  };
+
+  return {
+    workspace: ws,
+    member,
+    profile,
+    effectivePermissions: getEffectivePermissions(profile),
+  };
+}
+
+/**
+ * Loads the complete permission profile for a member in a workspace.
+ */
+export async function getMemberPermissionProfile(
+  databases: Databases,
+  workspaceId: string,
+  userId: string
+): Promise<MemberPermissionProfile | null> {
+  const resolved = await resolveWorkspaceMemberProfile(databases, workspaceId, userId);
+  return resolved?.profile ?? null;
 }
 
 /**

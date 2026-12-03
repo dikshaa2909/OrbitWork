@@ -3,36 +3,23 @@ import { Hono } from "hono";
 import { zValidator } from "@hono/zod-validator";
 
 import { createAdminClient, Query } from "@/lib/supabase";
-import { DATABASE_ID, MEMBERS_ID, ROLES_ID, WORKSPACES_ID } from "@/config";
-import { sessionMiddleware } from "@/lib/session-middleware";
-import { can, isReportOf } from "@/lib/permissions/engine";
-import { getMemberPermissionProfile, logPermissionAudit } from "@/lib/permissions/server";
+import { DATABASE_ID, MEMBERS_ID, ROLES_ID } from "@/config";
+import { withWorkspaceAuth } from "@/lib/auth-middleware";
+import { isReportOf } from "@/lib/permissions/engine";
+import { logPermissionAudit } from "@/lib/permissions/server";
 import { Role } from "@/features/roles/types";
-import { Workspace } from "@/features/workspaces/types";
 
-import { getMember } from "../utils";
 import { Member, MemberRole } from "../types";
 
 const app = new Hono()
   .get(
     "/",
-    sessionMiddleware,
     zValidator("query", z.object({ workspaceId: z.string() })),
+    withWorkspaceAuth(),
     async (c) => {
       const { users } = await createAdminClient();
       const databases = c.get("databases");
-      const user = c.get("user");
       const { workspaceId } = c.req.valid("query");
-
-      const member = await getMember({
-        databases,
-        workspaceId,
-        userId: user.$id,
-      });
-
-      if (!member) {
-        return c.json({ error: "Unauthorized" }, 401);
-      }
 
       const members = await databases.listDocuments<Member>(
         DATABASE_ID,
@@ -45,7 +32,9 @@ const app = new Hono()
           const user = await users.get(member.userId);
           let roleName = member.role as string;
           if (member.roleId) {
-            const roleDoc = await databases.getDocument<{ name: string }>(DATABASE_ID, ROLES_ID, member.roleId).catch(() => null);
+            const roleDoc = await databases
+              .getDocument<{ name: string }>(DATABASE_ID, ROLES_ID, member.roleId)
+              .catch(() => null);
             if (roleDoc) roleName = roleDoc.name;
           }
 
@@ -68,45 +57,23 @@ const app = new Hono()
   )
   .get(
     "/current",
-    sessionMiddleware,
     zValidator("query", z.object({ workspaceId: z.string() })),
+    withWorkspaceAuth(),
     async (c) => {
-      const databases = c.get("databases");
-      const user = c.get("user");
-      const { workspaceId } = c.req.valid("query");
-
-      const member = await getMember({
-        databases,
-        workspaceId,
-        userId: user.$id,
-      });
-
-      if (!member) {
-        return c.json({ error: "Unauthorized" }, 401);
-      }
-
-      let roleName = member.role as string;
-      if (member.roleId) {
-        const roleDoc = await databases.getDocument<{ name: string }>(DATABASE_ID, ROLES_ID, member.roleId).catch(() => null);
-        if (roleDoc) roleName = roleDoc.name;
-      }
-
-      return c.json({ data: { ...member, roleName } });
+      const member = c.get("member");
+      return c.json({ data: member });
     }
   )
   .delete(
     "/:memberId",
-    sessionMiddleware,
+    withWorkspaceAuth({ resource: "member" }),
     async (c) => {
       const { memberId } = c.req.param();
-      const user = c.get("user");
       const databases = c.get("databases");
-
-      const memberToDelete = await databases.getDocument<Member>(
-        DATABASE_ID,
-        MEMBERS_ID,
-        memberId,
-      );
+      const workspace = c.get("workspace");
+      const actorMember = c.get("member");
+      const permissions = c.get("permissions");
+      const memberToDelete = c.get("resolvedResource") as Member;
 
       const allMembersInWorkspace = await databases.listDocuments(
         DATABASE_ID,
@@ -114,44 +81,38 @@ const app = new Hono()
         [Query.equal("workspaceId", memberToDelete.workspaceId)]
       );
 
-      const profile = await getMemberPermissionProfile(
-        databases,
-        memberToDelete.workspaceId,
-        user.$id
-      );
-
-      if (!profile) {
-        return c.json({ error: "Unauthorized" }, 401);
-      }
-
-      const isSelf = profile.id === memberToDelete.$id || profile.id === memberToDelete.id;
-      if (!isSelf && !can(profile, "members:remove")) {
+      const isSelf = actorMember.id === memberToDelete.$id || actorMember.id === memberToDelete.id;
+      if (!isSelf && !permissions.can("members:remove")) {
         return c.json(
-          { error: "Forbidden: 'members:remove' permission required", requiredPermission: "members:remove", canRequest: true },
+          {
+            error: "Forbidden: 'members:remove' permission required",
+            requiredPermission: "members:remove",
+            canRequest: true,
+          },
           403
         );
       }
 
-      // Check if target is workspace owner (by creator userId or system owner flag)
-      const ws = await databases.getDocument<Workspace>(DATABASE_ID, WORKSPACES_ID, memberToDelete.workspaceId);
-      const isTargetOwner = ws.userId === memberToDelete.userId;
+      const isTargetOwner = workspace.userId === memberToDelete.userId;
       if (isTargetOwner) {
-        return c.json({ error: "Cannot delete or leave workspace as owner. Transfer ownership or delete the workspace." }, 403);
+        return c.json(
+          {
+            error:
+              "Cannot delete or leave workspace as owner. Transfer ownership or delete the workspace.",
+          },
+          403
+        );
       }
-      
+
       if (allMembersInWorkspace.total === 1) {
         return c.json({ error: "Cannot delete the only member" }, 400);
       }
 
-      await databases.deleteDocument(
-        DATABASE_ID,
-        MEMBERS_ID,
-        memberId,
-      );
+      await databases.deleteDocument(DATABASE_ID, MEMBERS_ID, memberId);
 
       await logPermissionAudit(databases, {
         workspaceId: memberToDelete.workspaceId,
-        actorMemberId: profile.id,
+        actorMemberId: actorMember.id,
         action: "DELETE",
         entityType: "MEMBER_ROLE",
         entityId: memberId,
@@ -163,7 +124,7 @@ const app = new Hono()
   )
   .patch(
     "/:memberId",
-    sessionMiddleware,
+    withWorkspaceAuth({ resource: "member", permission: "members:roles.assign" }),
     zValidator(
       "json",
       z.object({
@@ -175,14 +136,11 @@ const app = new Hono()
     async (c) => {
       const { memberId } = c.req.param();
       const { role, roleId, reportsToId } = c.req.valid("json");
-      const user = c.get("user");
       const databases = c.get("databases");
-
-      const memberToUpdate = await databases.getDocument<Member>(
-        DATABASE_ID,
-        MEMBERS_ID,
-        memberId,
-      );
+      const workspace = c.get("workspace");
+      const actorMember = c.get("member");
+      const profile = c.get("permissionProfile");
+      const memberToUpdate = c.get("resolvedResource") as Member;
 
       const allMembersInWorkspace = await databases.listDocuments(
         DATABASE_ID,
@@ -190,28 +148,11 @@ const app = new Hono()
         [Query.equal("workspaceId", memberToUpdate.workspaceId)]
       );
 
-      const profile = await getMemberPermissionProfile(
-        databases,
-        memberToUpdate.workspaceId,
-        user.$id
-      );
+      const isActorOwner =
+        profile.isWorkspaceOwner === true ||
+        (profile.role.isSystem && profile.role.level === 0);
 
-      if (!profile) {
-        return c.json({ error: "Unauthorized" }, 401);
-      }
-
-      if (!can(profile, "members:roles.assign")) {
-        return c.json(
-          { error: "Forbidden: 'members:roles.assign' permission required", requiredPermission: "members:roles.assign", canRequest: true },
-          403
-        );
-      }
-
-      const isActorOwner = profile.isWorkspaceOwner === true || (profile.role.isSystem && profile.role.level === 0);
-
-      // Check if target member is workspace owner
-      const ws = await databases.getDocument<Workspace>(DATABASE_ID, WORKSPACES_ID, memberToUpdate.workspaceId);
-      const isTargetOwner = ws.userId === memberToUpdate.userId;
+      const isTargetOwner = workspace.userId === memberToUpdate.userId;
       if (isTargetOwner && !isActorOwner) {
         return c.json({ error: "Cannot modify workspace owner" }, 403);
       }
@@ -220,14 +161,18 @@ const app = new Hono()
       if (!isActorOwner) {
         let targetCurrentLevel = 50; // default member
         if (memberToUpdate.roleId) {
-          const curRole = await databases.getDocument<Role>(DATABASE_ID, ROLES_ID, memberToUpdate.roleId).catch(() => null);
+          const curRole = await databases
+            .getDocument<Role>(DATABASE_ID, ROLES_ID, memberToUpdate.roleId)
+            .catch(() => null);
           if (curRole && curRole.level !== undefined) {
             targetCurrentLevel = curRole.level;
           }
         }
         if (targetCurrentLevel <= profile.role.level) {
           return c.json(
-            { error: `Cannot modify member whose rank (${targetCurrentLevel}) is at or above your level (${profile.role.level})` },
+            {
+              error: `Cannot modify member whose rank (${targetCurrentLevel}) is at or above your level (${profile.role.level})`,
+            },
             403
           );
         }
@@ -238,12 +183,14 @@ const app = new Hono()
         const targetRole = await databases.getDocument<Role>(DATABASE_ID, ROLES_ID, roleId);
         if (targetRole && targetRole.level <= profile.role.level) {
           return c.json(
-            { error: `Cannot assign role of level ${targetRole.level} at or above your level ${profile.role.level}` },
+            {
+              error: `Cannot assign role of level ${targetRole.level} at or above your level ${profile.role.level}`,
+            },
             403
           );
         }
       }
-      
+
       if (allMembersInWorkspace.total === 1 && !isTargetOwner && role && role !== MemberRole.ADMIN) {
         return c.json({ error: "Cannot downgrade the only member" }, 400);
       }
@@ -269,16 +216,11 @@ const app = new Hono()
       if (roleId !== undefined) updateData.roleId = roleId || null;
       if (reportsToId !== undefined) updateData.reportsToId = reportsToId || null;
 
-      await databases.updateDocument(
-        DATABASE_ID,
-        MEMBERS_ID,
-        memberId,
-        updateData
-      );
+      await databases.updateDocument(DATABASE_ID, MEMBERS_ID, memberId, updateData);
 
       await logPermissionAudit(databases, {
         workspaceId: memberToUpdate.workspaceId,
-        actorMemberId: profile.id,
+        actorMemberId: actorMember.id,
         action: "ASSIGN",
         entityType: "MEMBER_ROLE",
         entityId: memberId,

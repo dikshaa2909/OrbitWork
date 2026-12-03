@@ -24,6 +24,7 @@ export const useJoinInviteLink = () => {
       toast.success("Successfully joined workspace!");
       queryClient.invalidateQueries({ queryKey: ["workspaces"] });
       queryClient.invalidateQueries({ queryKey: ["members"] });
+      queryClient.invalidateQueries({ queryKey: ["workspace-bootstrap"] });
     },
     onError: (err: Error) => {
       toast.error(err.message || "Failed to join workspace");
