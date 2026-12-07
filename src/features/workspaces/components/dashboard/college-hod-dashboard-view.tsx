@@ -32,6 +32,7 @@ import { useGetBatches } from "@/features/college/api/use-get-batches";
 import { useGetBatchOverview } from "@/features/college/api/use-get-batch-overview";
 import { useGetMembers } from "@/features/members/api/use-get-members";
 import { getGroupProgress } from "@/features/college/utils";
+import { escapeCsvCell } from "@/lib/sanitize";
 import { Workspace } from "@/features/workspaces/types";
 import { Batch } from "@/features/college/types";
 
@@ -113,28 +114,42 @@ export const CollegeHodDashboardView: React.FC<CollegeHodDashboardViewProps> = (
       if (!res.ok) throw new Error("Failed to export grade sheet");
 
       const json = await res.json();
-      const rows = json.data || [];
+      const { milestoneHeaders = [], rows = [] } = json?.data || {};
 
       // Format as CSV
-      const headers = ["Group Code", "Project Title", "Guide", "Lead", "Score", "Status"];
+      const headers = [
+        "Team Code",
+        "Project Title",
+        "Members",
+        "Guides",
+        ...milestoneHeaders,
+        "Total Marks",
+      ];
       const csvLines = [
-        headers.join(","),
+        headers.map(escapeCsvCell).join(","),
         ...rows.map(
           (r: {
-            team_code?: string;
-            project_title?: string;
-            guide_name?: string;
-            lead_name?: string;
-            total_score?: number | null;
-            status?: string;
-          }) => [
-            `"${r.team_code || ""}"`,
-            `"${r.project_title || ""}"`,
-            `"${r.guide_name || ""}"`,
-            `"${r.lead_name || ""}"`,
-            `"${r.total_score ?? "N/A"}"`,
-            `"${r.status || "In Progress"}"`,
-          ].join(",")
+            teamCode?: string;
+            title?: string;
+            memberCount?: number;
+            guideCount?: number;
+            milestones?: Record<string, number>;
+            totalMarks?: number;
+          }) => {
+            const milestoneVals = (milestoneHeaders as string[]).map(
+              (h) => r.milestones?.[h] ?? 0
+            );
+            return [
+              r.teamCode || "",
+              r.title || "",
+              r.memberCount ?? 0,
+              r.guideCount ?? 0,
+              ...milestoneVals,
+              r.totalMarks ?? 0,
+            ]
+              .map(escapeCsvCell)
+              .join(",");
+          }
         ),
       ];
 

@@ -24,6 +24,14 @@ import {
   detectRasterImageFormat,
   optionalImageFieldSchema,
 } from "@/lib/upload";
+import {
+  CollegeGuardError,
+  assertAssignedGuide,
+  assertBatchInWorkspace,
+  assertTeamInWorkspace,
+  assertTeamMemberOrGuide,
+} from "@/features/college/server/services/auth-guards";
+import { aggregateSubmissionEvaluations } from "@/features/college/server/services/milestone-evaluation.service";
 import type { Databases } from "@/lib/supabase";
 
 const collegeWorkspace: Workspace = {
@@ -324,4 +332,122 @@ test("Phase 1B uploads & role hierarchy: reject SVG/oversized files and enforce 
     userId: collegeWorkspace.userId,
   };
   assert.strictEqual(assertCanAssignRole(trueOwnerProfile, HIERARCHY_LEVELS.OWNER, collegeWorkspace).allowed, true);
+});
+
+test("Phase 2 college guards & modularization: batch/team workspace scoping and evaluation deduplication", async () => {
+  for (const rel of [
+    "src/features/college/server/services/auth-guards.ts",
+    "src/features/college/server/services/user-enrichment.service.ts",
+    "src/features/college/server/services/milestone-evaluation.service.ts",
+    "src/features/college/server/services/team-progress.service.ts",
+    "src/features/college/server/routes/persona.route.ts",
+    "src/features/college/server/routes/batches.route.ts",
+    "src/features/college/server/routes/teams.route.ts",
+    "src/features/college/server/routes/milestones.route.ts",
+    "src/features/college/server/routes/submissions.route.ts",
+    "src/features/college/server/routes/verification.route.ts",
+  ]) {
+    assert.strictEqual(fs.existsSync(path.join(process.cwd(), rel)), true, `Missing ${rel}`);
+  }
+
+  const hodOverviewSrc = fs.readFileSync(
+    path.join(process.cwd(), "src/features/college/server/routes/batches.route.ts"),
+    "utf8"
+  );
+  assert.strictEqual(hodOverviewSrc.includes("TEAM_GUIDES_ID, []"), false);
+  assert.strictEqual(hodOverviewSrc.includes("ACADEMIC_TEAM_MEMBERS_ID, []"), false);
+
+  const collegeEntrySrc = fs.readFileSync(
+    path.join(process.cwd(), "src/features/college/server/route.ts"),
+    "utf8"
+  );
+  assert.strictEqual(collegeEntrySrc.includes("submit-review"), false);
+  assert.ok(collegeEntrySrc.includes("CollegeGuardError"));
+
+  const guardDb = {
+    async getDocument(_dbId: string, collectionId: string, docId: string) {
+      if (collectionId === "batches" && docId === "batch-ws-1") {
+        return { id: "batch-ws-1", workspace_id: "ws-college-1" };
+      }
+      if (collectionId === "batches" && docId === "batch-other") {
+        return { id: "batch-other", workspace_id: "ws-other" };
+      }
+      if (collectionId === "academic_teams" && docId === "team-1") {
+        return { id: "team-1", batch_id: "batch-ws-1", lead_member_id: "mem-lead" };
+      }
+      throw new Error("Not found");
+    },
+    async listDocuments(_dbId: string, collectionId: string, queries?: unknown[]) {
+      const qStr = JSON.stringify(queries || []);
+      if (collectionId === "team_guides") {
+        if (qStr.includes("mem-guide")) {
+          return { total: 1, documents: [{ id: "tg-1", team_id: "team-1", guide_member_id: "mem-guide" }] };
+        }
+        return { total: 0, documents: [] };
+      }
+      if (collectionId === "academic_team_members") {
+        if (qStr.includes("mem-student")) {
+          return { total: 1, documents: [{ id: "atm-1", team_id: "team-1", member_id: "mem-student" }] };
+        }
+        return { total: 0, documents: [] };
+      }
+      if (collectionId === "evaluations") {
+        return {
+          total: 2,
+          documents: [
+            {
+              id: "ev-1",
+              submission_id: "sub-1",
+              evaluator_member_id: "mem-guide-1",
+              rubric_criteria_id: "crit-1",
+              score: 18,
+              feedback: "Initial",
+              created_at: "2026-01-01T00:00:00.000Z",
+            },
+            {
+              id: "ev-2",
+              submission_id: "sub-1",
+              evaluator_member_id: "mem-guide-2",
+              rubric_criteria_id: "crit-1",
+              score: 22,
+              feedback: "Updated",
+              created_at: "2026-01-02T00:00:00.000Z",
+            },
+          ],
+        };
+      }
+      return { total: 0, documents: [] };
+    },
+  } as unknown as Databases;
+
+  const batch = await assertBatchInWorkspace(guardDb, "batch-ws-1", "ws-college-1");
+  assert.strictEqual(batch.id, "batch-ws-1");
+
+  await assert.rejects(
+    () => assertBatchInWorkspace(guardDb, "batch-other", "ws-college-1"),
+    (err: unknown) => err instanceof CollegeGuardError && err.status === 403
+  );
+  await assert.rejects(
+    () => assertBatchInWorkspace(guardDb, "batch-missing", "ws-college-1"),
+    (err: unknown) => err instanceof CollegeGuardError && err.status === 404
+  );
+
+  const teamCtx = await assertTeamInWorkspace(guardDb, "team-1", "ws-college-1");
+  assert.strictEqual(teamCtx.team.id, "team-1");
+
+  await assertAssignedGuide(guardDb, "team-1", "mem-guide", false);
+  await assert.rejects(
+    () => assertAssignedGuide(guardDb, "team-1", "mem-student", false),
+    (err: unknown) => err instanceof CollegeGuardError && err.status === 403
+  );
+
+  await assertTeamMemberOrGuide(guardDb, "team-1", "mem-student", false);
+  await assert.rejects(
+    () => assertTeamMemberOrGuide(guardDb, "team-1", "mem-stranger", false),
+    (err: unknown) => err instanceof CollegeGuardError && err.status === 403
+  );
+
+  // Deduplicates duplicate criterion evaluations instead of double-counting (22, not 40)
+  const agg = await aggregateSubmissionEvaluations(guardDb, ["sub-1"]);
+  assert.strictEqual(agg.get("sub-1")?.totalScore, 22);
 });

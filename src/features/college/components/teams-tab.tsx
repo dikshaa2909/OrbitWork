@@ -482,7 +482,7 @@ export const TeamsTab: React.FC<TeamsTabProps> = ({
             >
               <option value="">Choose a faculty mentor</option>
               {members.map((m) => {
-                const mId = (m.userId || m.$id || m.id) as string;
+                const mId = (m.id || m.$id) as string;
                 return (
                   <option key={mId} value={mId}>
                     {m.name || m.email} ({m.roleName || m.role})

@@ -380,3 +380,5 @@ export async function hydrateWorkspaceMembers<
     };
   });
 }
+
+export { verifyWorkspaceMemberId } from "@/lib/workspace-member";

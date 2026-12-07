@@ -525,24 +525,7 @@ export async function assertChannelAccess(
   };
 }
 
-/**
- * Verifies that `candidateMemberId` is a valid `public.members.id` (TEXT) record
- * belonging to `workspaceId` (blocks cross-workspace member IDOR and raw auth.users UUID FKs).
- */
-export async function verifyWorkspaceMemberId(
-  databases: Databases,
-  workspaceId: string,
-  candidateMemberId: string
-): Promise<Member | null> {
-  if (!candidateMemberId) return null;
-  const target = await databases
-    .getDocument<Member>(DATABASE_ID, MEMBERS_ID, candidateMemberId)
-    .catch(() => null);
-  if (!target || target.workspaceId !== workspaceId) {
-    return null;
-  }
-  return target;
-}
+export { verifyWorkspaceMemberId } from "@/lib/workspace-member";
 
 // ---------------------------------------------------------------------------
 // Legacy compatibility exports (backed by the same permission profile loader)

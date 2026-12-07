@@ -55,3 +55,36 @@ export async function promoteAcademicTeamLead(params: {
     })
     .eq("id", teamId);
 }
+
+/**
+ * Atomically demotes a member to MEMBER in `academic_team_members` and clears
+ * `academic_teams.lead_member_id` when they were the recorded lead.
+ */
+export async function demoteAcademicTeamMember(params: {
+  teamId: string;
+  memberId: string;
+  currentLeadMemberId?: string | null;
+}): Promise<void> {
+  const { teamId, memberId, currentLeadMemberId } = params;
+  if (!teamId || !memberId) return;
+
+  const supabase = getSupabaseAdminClient();
+  const now = new Date().toISOString();
+
+  await supabase
+    .from("academic_team_members")
+    .update({ role: "MEMBER" })
+    .eq("team_id", teamId)
+    .eq("member_id", memberId);
+
+  if (!currentLeadMemberId || currentLeadMemberId === memberId) {
+    await supabase
+      .from("academic_teams")
+      .update({
+        lead_member_id: null,
+        updated_at: now,
+      })
+      .eq("id", teamId)
+      .eq("lead_member_id", memberId);
+  }
+}

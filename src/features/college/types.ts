@@ -317,13 +317,6 @@ export const verifyTaskSchema = z.object({
   feedback: z.string().optional(),
 });
 
-export const submitTaskReviewSchema = z.object({
-  notes: z.string().optional(),
-  submissionNotes: z.string().optional(),
-  fileUrl: z.union([httpUrlSchema, z.literal("")]).optional(),
-  submissionFileUrl: z.union([httpUrlSchema, z.literal("")]).optional(),
-});
-
 export const submitTaskWorkSchema = z.object({
   submissionNotes: z.string().trim().min(1, "Submission notes are required"),
   submissionFileUrl: z.union([httpUrlSchema, z.literal("")]).optional(),
