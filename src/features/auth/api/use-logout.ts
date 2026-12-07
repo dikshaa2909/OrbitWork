@@ -4,6 +4,8 @@ import { useRouter } from "next/navigation";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 
 import { client } from "@/lib/rpc";
+import { parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 
 type ResponseType = InferResponseType<typeof client.api.auth.logout["$post"]>;
 
@@ -17,18 +19,13 @@ export const useLogout = () => {
   >({
     mutationFn: async () => {
       const response = await client.api.auth.logout["$post"]();
-
-      if (!response.ok) {
-        throw new Error("Failed to logout");
-      }
-
-      return await response.json();
+      return parseApiResponse<ResponseType>(response, "Failed to logout");
     },
     onSuccess: () => {
       toast.success("Logged out");
       router.refresh();
-      queryClient.invalidateQueries({ queryKey: ["current"] });
-      queryClient.invalidateQueries({ queryKey: ["workspaces"] });
+      queryClient.invalidateQueries({ queryKey: queryKeys.auth.current() });
+      queryClient.invalidateQueries({ queryKey: queryKeys.workspaces.all() });
     },
     onError: () => {
       toast.error("Failed to log out");

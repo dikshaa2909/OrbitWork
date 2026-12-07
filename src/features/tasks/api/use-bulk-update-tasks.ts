@@ -1,41 +1,30 @@
-import { toast } from "sonner";
 import { InferRequestType, InferResponseType } from "hono";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
-
+import { createApiMutation, parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { client } from "@/lib/rpc";
 
-type ResponseType = InferResponseType<typeof client.api.tasks["bulk-update"]["$post"], 200>;
-type RequestType = InferRequestType<typeof client.api.tasks["bulk-update"]["$post"]>;
+type ResponseType = InferResponseType<
+  (typeof client.api.tasks)["bulk-update"]["$post"],
+  200
+>;
+type RequestType = InferRequestType<
+  (typeof client.api.tasks)["bulk-update"]["$post"]
+>;
 
-export const useBulkUpdateTasks = () => {
-  const queryClient = useQueryClient();
-
-  const mutation = useMutation<
-    ResponseType,
-    Error,
-    RequestType
-  >({
-    mutationFn: async ({ json }) => {
-      const response = await client.api.tasks["bulk-update"]["$post"]({ json });
-
-      if (!response.ok) {
-        const errorData = (await response.json().catch(() => null)) as { error?: string } | null;
-        throw new Error(errorData?.error || "Failed to update tasks");
-      }
-
-      return await response.json();
-    },
-    onSuccess: () => {
-      toast.success("Tasks updated");
-
-      queryClient.invalidateQueries({ queryKey: ["tasks"] });
-      queryClient.invalidateQueries({ queryKey: ["project-analytics"] });
-      queryClient.invalidateQueries({ queryKey: ["workspace-analytics"] });
-    },
-    onError: (error) => {
-      toast.error(error.message || "Failed to update tasks");
-    }
-  });
-
-  return mutation;
-};
+export const useBulkUpdateTasks = createApiMutation<ResponseType, RequestType>({
+  mutationFn: async ({ json }) => {
+    const response = await client.api.tasks["bulk-update"].$post({ json });
+    return parseApiResponse<ResponseType>(response, "Failed to update tasks");
+  },
+  successMessage: "Tasks updated",
+  errorMessage: "Failed to update tasks",
+  invalidateKeys: [
+    queryKeys.tasks.all(),
+    queryKeys.projects.analyticsRoot(),
+    queryKeys.workspaces.analyticsRoot(),
+    queryKeys.college.batchOverviewAll(),
+    queryKeys.college.guideDashboardAll(),
+    queryKeys.college.studentGroupAll(),
+    queryKeys.college.pendingTasksAll(),
+  ],
+});

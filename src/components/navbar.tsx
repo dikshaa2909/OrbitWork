@@ -56,11 +56,11 @@ export const Navbar = () => {
   const workspaceId = useWorkspaceId();
   const {
     isReady,
-    isCollege,
+    isCollegeMode,
     isHod,
-    isGuide,
+    isFacultyGuide,
     isStudent,
-    isTeamLead,
+    isOfficialLead,
   } = useWorkspaceContext({ workspaceId });
 
   const pathnameParts = pathname.split("/");
@@ -68,14 +68,14 @@ export const Navbar = () => {
 
   let { title, description } = pathnameMap[pathnameKey] || defaultMap;
 
-  if (!pathnameKey && workspaceId && !isReady) {
+  if (workspaceId && !isReady) {
     title = "";
     description = "";
-  } else if (!pathnameKey && isCollege) {
-    if (isStudent || isTeamLead) {
+  } else if (!pathnameKey && isCollegeMode) {
+    if (isStudent || isOfficialLead) {
       title = "My Project Workspace";
       description = "Track your tasks, submit deliverables, and collaborate with your guide";
-    } else if (isGuide && !isHod) {
+    } else if (isFacultyGuide && !isHod) {
       title = "Faculty Guide Operations";
       description = "Review student deliverables and evaluate defense presentations";
     } else {

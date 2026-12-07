@@ -1,44 +1,30 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { toast } from "sonner";
+import { InferRequestType, InferResponseType } from "hono";
+import { createApiMutation, parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { client } from "@/lib/rpc";
 
-interface RemoveTeamMemberProps {
-  param: {
-    teamId: string;
-    memberId: string;
-  };
-}
+type ResponseType = InferResponseType<
+  (typeof client.api.college.teams)[":teamId"]["members"][":memberId"]["$delete"],
+  200
+>;
+type RequestType = InferRequestType<
+  (typeof client.api.college.teams)[":teamId"]["members"][":memberId"]["$delete"]
+>;
 
-export const useRemoveTeamMember = () => {
-  const queryClient = useQueryClient();
-
-  const mutation = useMutation({
-    mutationFn: async ({ param }: RemoveTeamMemberProps) => {
-      const response = await client.api.college["teams"][":teamId"]["members"][":memberId"].$delete({
-        param,
-      });
-
-      if (!response.ok) {
-        const errorData = (await response.json().catch(() => null)) as {
-          error?: string;
-        } | null;
-        throw new Error(errorData?.error || "Failed to remove member");
-      }
-
-      return await response.json();
-    },
-    onSuccess: () => {
-      toast.success("Student removed from group");
-      queryClient.invalidateQueries({ queryKey: ["college-guide-dashboard"] });
-      queryClient.invalidateQueries({ queryKey: ["college-teams"] });
-      queryClient.invalidateQueries({ queryKey: ["batch-overview"] });
-      queryClient.invalidateQueries({ queryKey: ["workspace-bootstrap"] });
-    },
-    onError: (err: Error) => {
-      toast.error(err.message || "Failed to remove student");
-    },
-  });
-
-  return mutation;
-};
-
+export const useRemoveTeamMember = createApiMutation<ResponseType, RequestType>({
+  mutationFn: async ({ param }) => {
+    const res = await client.api.college.teams[":teamId"].members[":memberId"].$delete({
+      param,
+    });
+    return parseApiResponse<ResponseType>(res, "Failed to remove member");
+  },
+  successMessage: "Student removed from group",
+  errorMessage: "Failed to remove student",
+  invalidateKeys: [
+    queryKeys.college.guideDashboardAll(),
+    queryKeys.college.teamsAll(),
+    queryKeys.college.batchOverviewAll(),
+    queryKeys.college.studentGroupAll(),
+    queryKeys.workspaces.bootstrapAll(),
+  ],
+});

@@ -1,12 +1,4 @@
-import {
-  PencilIcon,
-  CheckSquare,
-  Bug,
-  Bookmark,
-  Zap,
-  Clock,
-  Hash,
-} from "lucide-react";
+import { Clock, Hash, PencilIcon } from "lucide-react";
 
 import { MemberAvatar } from "@/features/members/components/member-avatar";
 import { Badge } from "@/components/ui/badge";
@@ -15,43 +7,16 @@ import { snakeCaseToTitleCase } from "@/lib/utils";
 import { DottedSeparator } from "@/components/dotted-separator";
 
 import { TaskDate } from "./task-date";
+import { TaskPriorityBadge, TaskTypeIcon } from "./task-badges";
 import { OverviewProperty } from "./overview-property";
 
-import { Task, TaskPriority, TaskType } from "../types";
+import { Task } from "../types";
 import { useEditTaskModal } from "../hooks/use-edit-task-modal";
 import { usePermissions } from "@/hooks/use-permissions";
 
 interface TaskOverviewProps {
   task: Task;
 }
-
-const getPriorityBadgeClass = (priority?: TaskPriority) => {
-  switch (priority) {
-    case TaskPriority.URGENT:
-      return "bg-rose-500/15 text-rose-600 border-rose-300 dark:border-rose-800";
-    case TaskPriority.HIGH:
-      return "bg-amber-500/15 text-amber-600 border-amber-300 dark:border-amber-800";
-    case TaskPriority.MEDIUM:
-      return "bg-blue-500/15 text-blue-600 border-blue-300 dark:border-blue-800";
-    case TaskPriority.LOW:
-      return "bg-emerald-500/15 text-emerald-600 border-emerald-300 dark:border-emerald-800";
-    default:
-      return "bg-slate-500/15 text-slate-600 border-slate-300 dark:border-slate-800";
-  }
-};
-
-const getTypeIcon = (type?: TaskType) => {
-  switch (type) {
-    case TaskType.BUG:
-      return <Bug className="size-3.5 text-rose-500 mr-1" />;
-    case TaskType.STORY:
-      return <Bookmark className="size-3.5 text-emerald-500 mr-1" />;
-    case TaskType.EPIC:
-      return <Zap className="size-3.5 text-purple-500 mr-1" />;
-    default:
-      return <CheckSquare className="size-3.5 text-blue-500 mr-1" />;
-  }
-};
 
 export const TaskOverview = ({ task }: TaskOverviewProps) => {
   const { open } = useEditTaskModal();
@@ -81,19 +46,16 @@ export const TaskOverview = ({ task }: TaskOverviewProps) => {
         <div className="flex flex-col gap-y-4">
           <OverviewProperty label="Issue Type">
             <div className="flex items-center text-sm font-medium">
-              {getTypeIcon(task.type)}
+              <TaskTypeIcon type={task.type} className="size-3.5 mr-1 shrink-0" />
               <span>{task.type || "TASK"}</span>
             </div>
           </OverviewProperty>
 
           <OverviewProperty label="Priority">
-            <span
-              className={`text-xs px-2.5 py-0.5 rounded-full font-semibold border ${getPriorityBadgeClass(
-                task.priority
-              )}`}
-            >
-              {task.priority || "MEDIUM"}
-            </span>
+            <TaskPriorityBadge
+              priority={task.priority}
+              className="px-2.5 font-semibold"
+            />
           </OverviewProperty>
 
           <OverviewProperty label="Assignee">

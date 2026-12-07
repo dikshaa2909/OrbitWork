@@ -128,50 +128,6 @@ const app = new Hono()
     await databases.deleteDocument(DATABASE_ID, SPRINTS_ID, sprintId);
 
     return c.json({ data: { $id: sprintId, id: sprintId } });
-  })
-  .post("/:sprintId/start", withWorkspaceAuth({ resource: "sprint", includeCollegePersona: false }), async (c) => {
-    const databases = c.get("databases");
-    const profile = c.get("permissionProfile");
-    const sprint = c.get("resolvedResource") as Sprint;
-    const { sprintId } = c.req.param();
-
-    if (!can(profile, "sprints:manage", { projectId: sprint.projectId || undefined })) {
-      return deny(c, "sprints:manage");
-    }
-
-    const updatedSprint = await databases.updateDocument<Sprint>(
-      DATABASE_ID,
-      SPRINTS_ID,
-      sprintId,
-      {
-        status: SprintStatus.ACTIVE,
-        startDate: sprint.startDate || new Date().toISOString(),
-      }
-    );
-
-    return c.json({ data: updatedSprint });
-  })
-  .post("/:sprintId/complete", withWorkspaceAuth({ resource: "sprint", includeCollegePersona: false }), async (c) => {
-    const databases = c.get("databases");
-    const profile = c.get("permissionProfile");
-    const sprint = c.get("resolvedResource") as Sprint;
-    const { sprintId } = c.req.param();
-
-    if (!can(profile, "sprints:manage", { projectId: sprint.projectId || undefined })) {
-      return deny(c, "sprints:manage");
-    }
-
-    const updatedSprint = await databases.updateDocument<Sprint>(
-      DATABASE_ID,
-      SPRINTS_ID,
-      sprintId,
-      {
-        status: SprintStatus.COMPLETED,
-        endDate: new Date().toISOString(),
-      }
-    );
-
-    return c.json({ data: updatedSprint });
   });
 
 export default app;

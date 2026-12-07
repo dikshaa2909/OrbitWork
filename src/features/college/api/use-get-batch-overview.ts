@@ -1,31 +1,27 @@
 import { useQuery } from "@tanstack/react-query";
+import { parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { client } from "@/lib/rpc";
-import { BatchGroupProgress } from "../types";
+import type { BatchGroupProgress } from "../types";
 
 interface UseGetBatchOverviewProps {
   batchId?: string;
 }
 
 export const useGetBatchOverview = ({ batchId }: UseGetBatchOverviewProps = {}) => {
-  const query = useQuery({
-    enabled: !!batchId,
-    queryKey: ["college-batch-overview", batchId],
+  return useQuery({
+    enabled: Boolean(batchId),
+    queryKey: queryKeys.college.batchOverview(batchId || ""),
     queryFn: async () => {
       if (!batchId) return [];
-
-      const response = await client.api.college.batches[":batchId"].overview.$get({
+      const res = await client.api.college.batches[":batchId"].overview.$get({
         param: { batchId },
       });
-
-      if (!response.ok) {
-        throw new Error("Failed to fetch batch overview");
-      }
-
-      const { data } = await response.json();
-      return data as BatchGroupProgress[];
+      const { data } = await parseApiResponse<{ data: BatchGroupProgress[] }>(
+        res,
+        "Failed to fetch batch overview"
+      );
+      return data;
     },
   });
-
-  return query;
 };
-

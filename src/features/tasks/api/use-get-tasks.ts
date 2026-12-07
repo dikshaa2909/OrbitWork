@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
-
+import { parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { client } from "@/lib/rpc";
-
 import { TaskStatus } from "../types";
 
 interface UseGetTasksProps {
@@ -14,7 +14,7 @@ interface UseGetTasksProps {
   search?: string | null;
   assigneeId?: string | null;
   dueDate?: string | null;
-};
+}
 
 export const useGetTasks = ({
   workspaceId,
@@ -25,11 +25,11 @@ export const useGetTasks = ({
   sprintId,
   search,
   assigneeId,
-  dueDate
+  dueDate,
 }: UseGetTasksProps) => {
-  const query = useQuery({
-    queryKey: [
-      "tasks",
+  return useQuery({
+    enabled: Boolean(workspaceId),
+    queryKey: queryKeys.tasks.list({
       workspaceId,
       projectId,
       status,
@@ -39,7 +39,7 @@ export const useGetTasks = ({
       search,
       assigneeId,
       dueDate,
-    ],
+    }),
     queryFn: async () => {
       const response = await client.api.tasks.$get({
         query: {
@@ -57,16 +57,12 @@ export const useGetTasks = ({
         },
       });
 
-      if (!response.ok) {
-        throw new Error("Failed to fetch tasks");
-      }
-
-      const { data } = await response.json();
+      const { data } = await parseApiResponse<{
+        data: Awaited<ReturnType<Awaited<ReturnType<typeof client.api.tasks.$get>>["json"]>>["data"];
+      }>(response, "Failed to fetch tasks");
 
       return data;
     },
     placeholderData: (previousData) => previousData,
   });
-
-  return query;
 };

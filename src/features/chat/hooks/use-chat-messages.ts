@@ -1,8 +1,9 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { getSupabaseBrowserClient } from "@/lib/oauth";
+import { queryKeys } from "@/lib/query-keys";
 import { useGetMessages } from "../api/use-get-messages";
 import { Message } from "../types";
 
@@ -18,12 +19,21 @@ export const useChatMessages = ({
   const queryClient = useQueryClient();
   const messagesQuery = useGetMessages({ channelId, parentMessageId });
 
+  const messageIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const ids = new Set<string>();
+    for (const msg of (messagesQuery.data || []) as Message[]) {
+      if (msg.id) ids.add(msg.id);
+    }
+    messageIdsRef.current = ids;
+  }, [messagesQuery.data]);
+
   useEffect(() => {
     if (!channelId) return;
 
     const supabase = getSupabaseBrowserClient();
 
-    // Subscribe to realtime changes on messages table for this channel
     const channel = supabase
       .channel(`chat:messages:${channelId}`)
       .on(
@@ -36,7 +46,7 @@ export const useChatMessages = ({
         },
         () => {
           queryClient.invalidateQueries({
-            queryKey: ["chat-messages", channelId],
+            queryKey: queryKeys.chat.channelMessages(channelId),
           });
         }
       )
@@ -47,9 +57,16 @@ export const useChatMessages = ({
           schema: "public",
           table: "message_reactions",
         },
-        () => {
+        (payload) => {
+          // Scope global reaction events strictly to messages loaded in this channel
+          const msgId =
+            (payload.new as { message_id?: string } | null)?.message_id ||
+            (payload.old as { message_id?: string } | null)?.message_id;
+          if (!msgId || !messageIdsRef.current.has(msgId)) {
+            return;
+          }
           queryClient.invalidateQueries({
-            queryKey: ["chat-messages", channelId],
+            queryKey: queryKeys.chat.channelMessages(channelId),
           });
         }
       )
@@ -65,4 +82,3 @@ export const useChatMessages = ({
     messages: (messagesQuery.data || []) as Message[],
   };
 };
-

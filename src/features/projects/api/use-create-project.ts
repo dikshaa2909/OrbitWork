@@ -1,38 +1,17 @@
-import { toast } from "sonner";
 import { InferRequestType, InferResponseType } from "hono";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
-
+import { createApiMutation, parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { client } from "@/lib/rpc";
 
-type ResponseType = InferResponseType<typeof client.api.projects["$post"], 200>;
-type RequestType = InferRequestType<typeof client.api.projects["$post"]>;
+type ResponseType = InferResponseType<(typeof client.api.projects)["$post"], 200>;
+type RequestType = InferRequestType<(typeof client.api.projects)["$post"]>;
 
-export const useCreateProject = () => {
-  const queryClient = useQueryClient();
-
-  const mutation = useMutation<
-    ResponseType,
-    Error,
-    RequestType
-  >({
-    mutationFn: async ({ form }) => {
-      const response = await client.api.projects["$post"]({ form });
-
-      if (!response.ok) {
-        const errorData = (await response.json().catch(() => null)) as { error?: string } | null;
-        throw new Error(errorData?.error || "Failed to create project");
-      }
-
-      return await response.json();
-    },
-    onSuccess: () => {
-      toast.success("Project created");
-      queryClient.invalidateQueries({ queryKey: ["projects"] });
-    },
-    onError: (error) => {
-      toast.error(error.message || "Failed to create project");
-    }
-  });
-
-  return mutation;
-};
+export const useCreateProject = createApiMutation<ResponseType, RequestType>({
+  mutationFn: async ({ form }) => {
+    const response = await client.api.projects.$post({ form });
+    return parseApiResponse<ResponseType>(response, "Failed to create project");
+  },
+  successMessage: "Project created",
+  errorMessage: "Failed to create project",
+  invalidateKeys: [queryKeys.projects.all()],
+});

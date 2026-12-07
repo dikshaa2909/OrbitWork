@@ -1,5 +1,5 @@
-import { toast } from "sonner";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { createApiMutation, parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { client } from "@/lib/rpc";
 
 interface ApproveAccessRequestPayload {
@@ -10,34 +10,29 @@ interface ApproveAccessRequestPayload {
   reviewNote?: string;
 }
 
-export const useApproveAccessRequest = () => {
-  const queryClient = useQueryClient();
-
-  const mutation = useMutation({
-    mutationFn: async ({ requestId, workspaceId, grantType, expiresAt, reviewNote }: ApproveAccessRequestPayload) => {
-      const response = await client.api["access-requests"][":requestId"]["approve"].$post({
-        param: { requestId },
-        json: { workspaceId, grantType, expiresAt, reviewNote },
-      });
-
-      if (!response.ok) {
-        const err = (await response.json().catch(() => null)) as { error?: string } | null;
-        throw new Error(err?.error || "Failed to approve request");
-      }
-
-      return await response.json();
-    },
-    onSuccess: () => {
-      toast.success("Access request approved");
-      queryClient.invalidateQueries({ queryKey: ["access-requests"] });
-      queryClient.invalidateQueries({ queryKey: ["effective-permissions"] });
-      queryClient.invalidateQueries({ queryKey: ["workspace-bootstrap"] });
-      queryClient.invalidateQueries({ queryKey: ["notifications"] });
-    },
-    onError: (err: Error) => {
-      toast.error(err.message || "Failed to approve request");
-    },
-  });
-
-  return mutation;
-};
+export const useApproveAccessRequest = createApiMutation<
+  unknown,
+  ApproveAccessRequestPayload
+>({
+  mutationFn: async ({
+    requestId,
+    workspaceId,
+    grantType,
+    expiresAt,
+    reviewNote,
+  }) => {
+    const response = await client.api["access-requests"][":requestId"].approve.$post({
+      param: { requestId },
+      json: { workspaceId, grantType, expiresAt, reviewNote },
+    });
+    return parseApiResponse(response, "Failed to approve request");
+  },
+  successMessage: "Access request approved",
+  errorMessage: "Failed to approve request",
+  invalidateKeys: [
+    queryKeys.accessRequests.all(),
+    queryKeys.members.effectivePermissionsAll(),
+    queryKeys.workspaces.bootstrapAll(),
+    queryKeys.notifications.all(),
+  ],
+});

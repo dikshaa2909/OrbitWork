@@ -1,4 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
+import { parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { client } from "@/lib/rpc";
 
 interface UseGetMyRequestsProps {
@@ -6,22 +8,17 @@ interface UseGetMyRequestsProps {
 }
 
 export const useGetMyRequests = ({ workspaceId }: UseGetMyRequestsProps) => {
-  const query = useQuery({
-    queryKey: ["access-requests", "mine", workspaceId],
+  return useQuery({
+    enabled: Boolean(workspaceId),
+    queryKey: queryKeys.accessRequests.mine(workspaceId),
     queryFn: async () => {
-      const response = await client.api["access-requests"]["mine"].$get({
+      const response = await client.api["access-requests"].mine.$get({
         query: { workspaceId },
       });
-
-      if (!response.ok) {
-        throw new Error("Failed to fetch your access requests");
-      }
-
-      const { data } = await response.json();
+      const { data } = await parseApiResponse<{
+        data: Awaited<ReturnType<Awaited<ReturnType<(typeof client.api)["access-requests"]["mine"]["$get"]>>["json"]>>["data"];
+      }>(response, "Failed to fetch your access requests");
       return data;
     },
-    enabled: !!workspaceId,
   });
-
-  return query;
 };

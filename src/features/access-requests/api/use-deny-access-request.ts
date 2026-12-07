@@ -1,5 +1,5 @@
-import { toast } from "sonner";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { createApiMutation, parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { client } from "@/lib/rpc";
 
 interface DenyAccessRequestPayload {
@@ -8,32 +8,21 @@ interface DenyAccessRequestPayload {
   reviewNote?: string;
 }
 
-export const useDenyAccessRequest = () => {
-  const queryClient = useQueryClient();
-
-  const mutation = useMutation({
-    mutationFn: async ({ requestId, workspaceId, reviewNote }: DenyAccessRequestPayload) => {
-      const response = await client.api["access-requests"][":requestId"]["deny"].$post({
-        param: { requestId },
-        json: { workspaceId, reviewNote },
-      });
-
-      if (!response.ok) {
-        const err = (await response.json().catch(() => null)) as { error?: string } | null;
-        throw new Error(err?.error || "Failed to deny request");
-      }
-
-      return await response.json();
-    },
-    onSuccess: () => {
-      toast.info("Access request denied");
-      queryClient.invalidateQueries({ queryKey: ["access-requests"] });
-      queryClient.invalidateQueries({ queryKey: ["notifications"] });
-    },
-    onError: (err: Error) => {
-      toast.error(err.message || "Failed to deny request");
-    },
-  });
-
-  return mutation;
-};
+export const useDenyAccessRequest = createApiMutation<
+  unknown,
+  DenyAccessRequestPayload
+>({
+  mutationFn: async ({ requestId, workspaceId, reviewNote }) => {
+    const response = await client.api["access-requests"][":requestId"].deny.$post({
+      param: { requestId },
+      json: { workspaceId, reviewNote },
+    });
+    return parseApiResponse(response, "Failed to deny request");
+  },
+  successMessage: "Access request denied",
+  errorMessage: "Failed to deny request",
+  invalidateKeys: [
+    queryKeys.accessRequests.all(),
+    queryKeys.notifications.all(),
+  ],
+});

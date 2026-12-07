@@ -1,54 +1,36 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { toast } from "sonner";
+import { InferRequestType, InferResponseType } from "hono";
+import { createApiMutation, parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { client } from "@/lib/rpc";
 
-interface UpdateTeamMemberRoleProps {
-  param: {
-    teamId: string;
-    memberId: string;
-  };
-  json: {
-    role: "LEAD" | "MEMBER";
-  };
-}
+type ResponseType = InferResponseType<
+  (typeof client.api.college.teams)[":teamId"]["members"][":memberId"]["role"]["$patch"],
+  200
+>;
+type RequestType = InferRequestType<
+  (typeof client.api.college.teams)[":teamId"]["members"][":memberId"]["role"]["$patch"]
+>;
 
-export const useUpdateTeamMemberRole = () => {
-  const queryClient = useQueryClient();
-
-  const mutation = useMutation({
-    mutationFn: async ({ param, json }: UpdateTeamMemberRoleProps) => {
-      const response = await client.api.college["teams"][":teamId"]["members"][":memberId"]["role"].$patch({
-        param,
-        json,
-      });
-
-      if (!response.ok) {
-        const errorData = (await response.json().catch(() => null)) as {
-          error?: string;
-        } | null;
-        throw new Error(errorData?.error || "Failed to update member role");
-      }
-
-      return await response.json();
-    },
-    onSuccess: (_, variables) => {
-      toast.success(
-        variables.json.role === "LEAD"
-          ? "Student promoted to Team Lead"
-          : "Role updated to Member"
-      );
-      queryClient.invalidateQueries({ queryKey: ["college-guide-dashboard"] });
-      queryClient.invalidateQueries({ queryKey: ["college-teams"] });
-      queryClient.invalidateQueries({ queryKey: ["batch-overview"] });
-      queryClient.invalidateQueries({ queryKey: ["college-persona"] });
-      queryClient.invalidateQueries({ queryKey: ["workspace-bootstrap"] });
-      queryClient.invalidateQueries({ queryKey: ["members"] });
-    },
-    onError: (err: Error) => {
-      toast.error(err.message || "Failed to update member role");
-    },
-  });
-
-  return mutation;
-};
-
+export const useUpdateTeamMemberRole = createApiMutation<ResponseType, RequestType>({
+  mutationFn: async ({ param, json }) => {
+    const res = await client.api.college.teams[":teamId"].members[":memberId"].role.$patch({
+      param,
+      json,
+    });
+    return parseApiResponse<ResponseType>(res, "Failed to update member role");
+  },
+  successMessage: (data) =>
+    data.data.role === "LEAD"
+      ? "Student promoted to Team Lead"
+      : "Role updated to Member",
+  errorMessage: "Failed to update member role",
+  invalidateKeys: [
+    queryKeys.college.guideDashboardAll(),
+    queryKeys.college.teamsAll(),
+    queryKeys.college.batchOverviewAll(),
+    queryKeys.college.studentGroupAll(),
+    queryKeys.college.personaAll(),
+    queryKeys.workspaces.bootstrapAll(),
+    queryKeys.members.all(),
+  ],
+});

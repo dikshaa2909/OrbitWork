@@ -1,6 +1,8 @@
 import { useQuery } from "@tanstack/react-query";
+import { parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { client } from "@/lib/rpc";
-import { TeamMilestoneItem, AcademicTeam, Batch } from "../types";
+import type { AcademicTeam, Batch, TeamMilestoneItem } from "../types";
 
 interface UseGetTeamMilestonesProps {
   teamId?: string | null;
@@ -12,28 +14,20 @@ interface TeamMilestonesData {
   milestones: TeamMilestoneItem[];
 }
 
-export const useGetTeamMilestones = ({
-  teamId,
-}: UseGetTeamMilestonesProps) => {
-  const query = useQuery({
-    queryKey: ["team-milestones", teamId],
+export const useGetTeamMilestones = ({ teamId }: UseGetTeamMilestonesProps) => {
+  return useQuery({
+    enabled: Boolean(teamId),
+    queryKey: queryKeys.college.teamMilestones(teamId || ""),
     queryFn: async (): Promise<TeamMilestonesData | null> => {
       if (!teamId) return null;
-
-      const response = await client.api.college["teams"][":teamId"]["milestones"].$get({
+      const res = await client.api.college.teams[":teamId"].milestones.$get({
         param: { teamId },
       });
-
-      if (!response.ok) {
-        throw new Error("Failed to fetch group milestones");
-      }
-
-      const { data } = await response.json();
-      return data as unknown as TeamMilestonesData;
+      const { data } = await parseApiResponse<{ data: TeamMilestonesData }>(
+        res,
+        "Failed to fetch group milestones"
+      );
+      return data;
     },
-    enabled: Boolean(teamId),
   });
-
-  return query;
 };
-

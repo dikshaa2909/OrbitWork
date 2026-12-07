@@ -2,14 +2,7 @@
 
 import Link from "next/link";
 import { ColumnDef } from "@tanstack/react-table";
-import {
-  ArrowUpDown,
-  MoreVertical,
-  Bug,
-  CheckSquare,
-  Bookmark,
-  Zap,
-} from "lucide-react";
+import { ArrowUpDown, MoreVertical } from "lucide-react";
 
 import { MemberAvatar } from "@/features/members/components/member-avatar";
 import { ProjectAvatar } from "@/features/projects/components/project-avatar";
@@ -19,49 +12,8 @@ import { snakeCaseToTitleCase } from "@/lib/utils";
 
 import { TaskDate } from "./task-date";
 import { TaskActions } from "./task-actions";
-import { Task, TaskPriority, TaskType } from "../types";
-
-const getTypeIcon = (type?: TaskType) => {
-  switch (type) {
-    case TaskType.BUG:
-      return <Bug className="size-4 text-rose-500 mr-1.5 shrink-0" />;
-    case TaskType.STORY:
-      return <Bookmark className="size-4 text-emerald-500 mr-1.5 shrink-0" />;
-    case TaskType.EPIC:
-      return <Zap className="size-4 text-purple-500 mr-1.5 shrink-0" />;
-    default:
-      return <CheckSquare className="size-4 text-blue-500 mr-1.5 shrink-0" />;
-  }
-};
-
-const getPriorityBadge = (priority?: TaskPriority) => {
-  switch (priority) {
-    case TaskPriority.URGENT:
-      return (
-        <span className="text-xs px-2 py-0.5 rounded-full font-medium bg-rose-500/15 text-rose-600 border border-rose-300 dark:border-rose-800">
-          Urgent
-        </span>
-      );
-    case TaskPriority.HIGH:
-      return (
-        <span className="text-xs px-2 py-0.5 rounded-full font-medium bg-amber-500/15 text-amber-600 border border-amber-300 dark:border-amber-800">
-          High
-        </span>
-      );
-    case TaskPriority.LOW:
-      return (
-        <span className="text-xs px-2 py-0.5 rounded-full font-medium bg-emerald-500/15 text-emerald-600 border border-emerald-300 dark:border-emerald-800">
-          Low
-        </span>
-      );
-    default:
-      return (
-        <span className="text-xs px-2 py-0.5 rounded-full font-medium bg-blue-500/15 text-blue-600 border border-blue-300 dark:border-blue-800">
-          Medium
-        </span>
-      );
-  }
-};
+import { TaskPriorityBadge, TaskTypeIcon } from "./task-badges";
+import { Task } from "../types";
 
 export const columns: ColumnDef<Task>[] = [
   {
@@ -71,7 +23,7 @@ export const columns: ColumnDef<Task>[] = [
       const type = row.original.type;
       return (
         <div className="flex items-center text-xs font-medium">
-          {getTypeIcon(type)}
+          <TaskTypeIcon type={type} />
           <span>{type || "TASK"}</span>
         </div>
       );
@@ -118,7 +70,7 @@ export const columns: ColumnDef<Task>[] = [
     header: "Priority",
     cell: ({ row }) => {
       const priority = row.original.priority;
-      return getPriorityBadge(priority);
+      return <TaskPriorityBadge priority={priority} />;
     },
   },
   {

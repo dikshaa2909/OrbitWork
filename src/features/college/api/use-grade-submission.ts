@@ -1,6 +1,6 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { InferRequestType, InferResponseType } from "hono";
-import { toast } from "sonner";
+import { createApiMutation, parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { client } from "@/lib/rpc";
 
 type ResponseType = InferResponseType<
@@ -11,35 +11,22 @@ type RequestType = InferRequestType<
   (typeof client.api.college.submissions)[":submissionId"]["grade"]["$post"]
 >;
 
-export const useGradeSubmission = () => {
-  const queryClient = useQueryClient();
-
-  const mutation = useMutation<ResponseType, Error, RequestType>({
-    mutationFn: async ({ param, json }) => {
-      const response = await client.api.college.submissions[":submissionId"].grade.$post({
-        param,
-        json,
-      });
-
-      if (!response.ok) {
-        const errorData = (await response.json().catch(() => null)) as {
-          error?: string;
-        } | null;
-        throw new Error(errorData?.error || "Failed to grade submission");
-      }
-
-      return await response.json();
-    },
-    onSuccess: () => {
-      toast.success("Evaluation recorded");
-      queryClient.invalidateQueries({ queryKey: ["college-milestones"] });
-      queryClient.invalidateQueries({ queryKey: ["college-submission-rubrics"] });
-    },
-    onError: (err) => {
-      toast.error(err.message || "Failed to record evaluation");
-    },
-  });
-
-  return mutation;
-};
-
+export const useGradeSubmission = createApiMutation<ResponseType, RequestType>({
+  mutationFn: async ({ param, json }) => {
+    const res = await client.api.college.submissions[":submissionId"].grade.$post({
+      param,
+      json,
+    });
+    return parseApiResponse<ResponseType>(res, "Failed to grade submission");
+  },
+  successMessage: "Evaluation recorded",
+  errorMessage: "Failed to record evaluation",
+  invalidateKeys: (_, variables) => [
+    queryKeys.college.milestonesAll(),
+    queryKeys.college.teamMilestonesAll(),
+    queryKeys.college.hodMilestoneOverviewAll(),
+    queryKeys.college.guideSubmissionsAll(),
+    queryKeys.college.submissionRubrics(variables.param.submissionId),
+    queryKeys.college.studentGroupAll(),
+  ],
+});

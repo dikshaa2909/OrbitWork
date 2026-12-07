@@ -1,32 +1,31 @@
 import { useQuery } from "@tanstack/react-query";
+import { parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { client } from "@/lib/rpc";
-import { GuideTaskVerificationItem } from "../types";
+import type { GuideTaskVerificationItem } from "../types";
 
 interface UseGetPendingTasksProps {
   workspaceId?: string;
   batchId?: string;
 }
 
-export const useGetPendingTasks = ({ workspaceId, batchId }: UseGetPendingTasksProps = {}) => {
-  const query = useQuery({
-    enabled: !!workspaceId,
-    queryKey: ["college-guide-pending-tasks", workspaceId, batchId],
+export const useGetPendingTasks = ({
+  workspaceId,
+  batchId,
+}: UseGetPendingTasksProps = {}) => {
+  return useQuery({
+    enabled: Boolean(workspaceId),
+    queryKey: queryKeys.college.pendingTasks(workspaceId || "", batchId),
     queryFn: async () => {
       if (!workspaceId) return [];
-
-      const response = await client.api.college.guide["pending-tasks"].$get({
+      const res = await client.api.college.guide["pending-tasks"].$get({
         query: { workspaceId, batchId },
       });
-
-      if (!response.ok) {
-        throw new Error("Failed to fetch pending verification tasks");
-      }
-
-      const { data } = await response.json();
-      return data as GuideTaskVerificationItem[];
+      const { data } = await parseApiResponse<{ data: GuideTaskVerificationItem[] }>(
+        res,
+        "Failed to fetch pending verification tasks"
+      );
+      return data;
     },
   });
-
-  return query;
 };
-

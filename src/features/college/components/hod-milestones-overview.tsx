@@ -2,7 +2,8 @@
 
 import React, { useState } from "react";
 import { format } from "date-fns";
-import { escapeCsvCell, safeExternalUrl } from "@/lib/sanitize";
+import { downloadCsvMarksheet } from "@/features/college/utils";
+import { safeExternalUrl } from "@/lib/sanitize";
 import {
   Award,
   CheckCircle2,
@@ -112,36 +113,7 @@ export const HodMilestonesOverview: React.FC<HodMilestonesOverviewProps> = ({
 
   const handleExportCSV = async () => {
     try {
-      const res = await fetch(`/api/college/batches/${batch.id}/export-sheet`);
-      const json = await res.json();
-      if (!json?.data) throw new Error("No data returned");
-
-      const { batchName, department, academicYear, milestoneHeaders, rows } = json.data;
-
-      const headers = ["Team Code", "Project Title", "Members", "Guides", ...milestoneHeaders, "Total Marks"];
-      const csvRows = [headers.map(escapeCsvCell).join(",")];
-
-      for (const r of rows) {
-        const milestoneVals = milestoneHeaders.map((h: string) => r.milestones[h] || 0);
-        const row = [
-          r.teamCode,
-          r.title,
-          r.memberCount,
-          r.guideCount,
-          ...milestoneVals,
-          r.totalMarks,
-        ];
-        csvRows.push(row.map(escapeCsvCell).join(","));
-      }
-
-      const csvContent = "data:text/csv;charset=utf-8," + encodeURIComponent(csvRows.join("\n"));
-      const link = document.createElement("a");
-      link.setAttribute("href", csvContent);
-      link.setAttribute("download", `${batchName}_${department}_${academicYear}_Marksheet.csv`);
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-
+      await downloadCsvMarksheet(batch.id);
       toast.success("Consolidated grade sheet downloaded");
     } catch {
       toast.error("Failed to generate export sheet");

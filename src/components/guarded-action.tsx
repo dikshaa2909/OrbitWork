@@ -31,14 +31,21 @@ export const GuardedAction: React.FC<GuardedActionProps> = ({
   requestButtonLabel = "Request access",
   children,
 }) => {
-  const { can, isLoading } = usePermissions(workspaceId, projectId);
+  const { can, isReady } = usePermissions(workspaceId, projectId);
   const [dialogOpen, setDialogOpen] = useState(false);
 
-  const hasAccess = can(permission, context);
-
-  if (isLoading) {
-    return <>{children}</>;
+  if (!isReady) {
+    return (
+      <div
+        className="opacity-50 pointer-events-none select-none"
+        aria-disabled="true"
+      >
+        {children}
+      </div>
+    );
   }
+
+  const hasAccess = can(permission, context);
 
   if (hasAccess) {
     return <>{children}</>;

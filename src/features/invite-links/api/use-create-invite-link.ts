@@ -1,5 +1,5 @@
-import { toast } from "sonner";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { createApiMutation, parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { client } from "@/lib/rpc";
 
 interface CreateInviteLinkPayload {
@@ -13,28 +13,15 @@ interface CreateInviteLinkPayload {
   maxUses?: number;
 }
 
-export const useCreateInviteLink = () => {
-  const queryClient = useQueryClient();
-
-  const mutation = useMutation({
-    mutationFn: async (json: CreateInviteLinkPayload) => {
-      const response = await client.api["invite-links"].$post({ json });
-
-      if (!response.ok) {
-        const err = (await response.json().catch(() => null)) as { error?: string } | null;
-        throw new Error(err?.error || "Failed to generate invite link");
-      }
-
-      return await response.json();
-    },
-    onSuccess: () => {
-      toast.success("Role-bound invite link generated");
-      queryClient.invalidateQueries({ queryKey: ["invite-links"] });
-    },
-    onError: (err: Error) => {
-      toast.error(err.message || "Failed to generate invite link");
-    },
-  });
-
-  return mutation;
-};
+export const useCreateInviteLink = createApiMutation<
+  { data: { code?: string; id?: string; [key: string]: unknown } },
+  CreateInviteLinkPayload
+>({
+  mutationFn: async (json) => {
+    const response = await client.api["invite-links"].$post({ json });
+    return parseApiResponse(response, "Failed to generate invite link");
+  },
+  successMessage: "Role-bound invite link generated",
+  errorMessage: "Failed to generate invite link",
+  invalidateKeys: [queryKeys.inviteLinks.all()],
+});

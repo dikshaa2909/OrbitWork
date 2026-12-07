@@ -451,3 +451,62 @@ test("Phase 2 college guards & modularization: batch/team workspace scoping and 
   const agg = await aggregateSubmissionEvaluations(guardDb, ["sub-1"]);
   assert.strictEqual(agg.get("sub-1")?.totalScore, 22);
 });
+
+test("Phase 3 invariants: dead files removed, Supabase consolidated, and shared client helpers exist", () => {
+  const removedPaths = [
+    "utils",
+    "src/utils",
+    "src/lib/appwrite.ts",
+    "src/features/college/components/rubric-grading-dialog.tsx",
+    "src/features/college/api/use-get-milestones.ts",
+    "src/components/ui/chart.tsx",
+    "src/features/tasks/api/use-create-label.ts",
+    "src/features/tasks/api/use-get-labels.ts",
+    "src/features/notifications/types.ts",
+    "src/features/tasks/components/create-task-form.tsx",
+    "src/features/tasks/components/edit-task-form.tsx",
+  ];
+  for (const rel of removedPaths) {
+    assert.strictEqual(
+      fs.existsSync(path.join(process.cwd(), rel)),
+      false,
+      `${rel} should be removed during Phase 3 cleanup`
+    );
+  }
+
+  const requiredPaths = [
+    "src/lib/api-client.ts",
+    "src/lib/supabase/index.ts",
+    "src/lib/supabase/client.ts",
+    "src/lib/supabase/server.ts",
+    "src/lib/supabase/middleware.ts",
+    "src/components/image-upload-field.tsx",
+    "src/components/form-dialog.tsx",
+    "src/components/editor/dynamic-rich-text-editor.tsx",
+    "src/features/tasks/components/task-form.tsx",
+    "src/features/tasks/components/task-badges.tsx",
+  ];
+  for (const rel of requiredPaths) {
+    assert.strictEqual(
+      fs.existsSync(path.join(process.cwd(), rel)),
+      true,
+      `${rel} must exist`
+    );
+  }
+
+  const guardedActionSrc = fs.readFileSync(
+    path.join(process.cwd(), "src/components/guarded-action.tsx"),
+    "utf8"
+  );
+  assert.strictEqual(guardedActionSrc.includes("pointer-events-none"), true);
+  assert.strictEqual(guardedActionSrc.includes("if (isLoading) return <>{children}</>"), false);
+
+  const ctxHookSrc = fs.readFileSync(
+    path.join(process.cwd(), "src/hooks/use-workspace-context.ts"),
+    "utf8"
+  );
+  assert.strictEqual(ctxHookSrc.includes("isCollegeMode"), true);
+  assert.strictEqual(ctxHookSrc.includes("isFacultyGuide"), true);
+  assert.strictEqual(ctxHookSrc.includes("isOfficialLead"), true);
+  assert.strictEqual(ctxHookSrc.includes("isPlaceholderData"), true);
+});

@@ -1,5 +1,6 @@
 "use client";
 
+import { useEffect } from "react";
 import { z } from "zod";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
@@ -35,47 +36,109 @@ import {
 
 import { Task, TaskPriority, TaskStatus, TaskType } from "../types";
 import { createTaskSchema } from "../schemas";
+import { useCreateTask } from "../api/use-create-task";
 import { useUpdateTask } from "../api/use-update-task";
 
-interface EditTaskFormProps {
+interface TaskFormProps {
+  mode: "create" | "edit";
   onCancel?: () => void;
-  projectOptions: { id: string; name: string; imageUrl: string }[];
+  projectOptions: { id: string; name: string; imageUrl?: string }[];
   memberOptions: { id: string; name: string }[];
-  initialValues: Task;
+  isCollegeGroupMode?: boolean;
+  collegeGroupTitle?: string;
+  defaultProjectId?: string;
+  initialValues?: Task;
 }
 
-export const EditTaskForm = ({
+export const TaskForm = ({
+  mode,
   onCancel,
   projectOptions,
   memberOptions,
+  isCollegeGroupMode = false,
+  defaultProjectId,
   initialValues,
-}: EditTaskFormProps) => {
+}: TaskFormProps) => {
   const workspaceId = useWorkspaceId();
-  const { mutate, isPending } = useUpdateTask();
+  const { mutate: createTask, isPending: isCreating } = useCreateTask();
+  const { mutate: updateTask, isPending: isUpdating } = useUpdateTask();
+  const isPending = mode === "create" ? isCreating : isUpdating;
+
   const { data: sprintsData } = useGetSprints({ workspaceId });
   const sprints = sprintsData?.documents || [];
 
+  const initialProjectId =
+    initialValues?.projectId || defaultProjectId || projectOptions[0]?.id || "";
+
   const form = useForm<z.infer<typeof createTaskSchema>>({
     resolver: zodResolver(createTaskSchema.omit({ workspaceId: true })),
-    defaultValues: {
-      ...initialValues,
-      type: initialValues.type || TaskType.TASK,
-      priority: initialValues.priority || TaskPriority.MEDIUM,
-      storyPoints: initialValues.storyPoints || undefined,
-      estimatedHours: initialValues.estimatedHours || undefined,
-      sprintId: initialValues.sprintId || undefined,
-      description: initialValues.description || "",
-      dueDate: initialValues.dueDate
-        ? new Date(initialValues.dueDate)
-        : undefined,
-    },
+    defaultValues:
+      mode === "edit" && initialValues
+        ? {
+            ...initialValues,
+            type: initialValues.type || TaskType.TASK,
+            priority: initialValues.priority || TaskPriority.MEDIUM,
+            storyPoints: initialValues.storyPoints || undefined,
+            estimatedHours: initialValues.estimatedHours || undefined,
+            sprintId: initialValues.sprintId || undefined,
+            description: initialValues.description || "",
+            dueDate: initialValues.dueDate
+              ? new Date(initialValues.dueDate)
+              : undefined,
+          }
+        : {
+            workspaceId,
+            projectId: initialProjectId,
+            type: TaskType.TASK,
+            priority: TaskPriority.MEDIUM,
+            status: TaskStatus.TODO,
+            assigneeId: memberOptions[0]?.id || "",
+            dueDate: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+          },
   });
 
+  useEffect(() => {
+    if (mode === "create" && !form.getValues("assigneeId") && memberOptions[0]?.id) {
+      form.setValue("assigneeId", memberOptions[0].id);
+    }
+  }, [mode, memberOptions, form]);
+
+  useEffect(() => {
+    if (mode === "create" && !form.getValues("projectId") && initialProjectId) {
+      form.setValue("projectId", initialProjectId);
+    }
+  }, [mode, initialProjectId, form]);
+
   const onSubmit = (values: z.infer<typeof createTaskSchema>) => {
-    mutate(
+    if (mode === "edit" && initialValues) {
+      updateTask(
+        {
+          json: values,
+          param: { taskId: initialValues.$id || initialValues.id },
+        },
+        {
+          onSuccess: () => {
+            form.reset();
+            onCancel?.();
+          },
+        }
+      );
+      return;
+    }
+
+    const finalProjectId = values.projectId || initialProjectId;
+    createTask(
       {
-        json: values,
-        param: { taskId: initialValues.$id || initialValues.id },
+        json: {
+          ...values,
+          workspaceId,
+          projectId: finalProjectId,
+          dueDate: values.dueDate
+            ? values.dueDate instanceof Date
+              ? values.dueDate
+              : new Date(values.dueDate)
+            : null,
+        },
       },
       {
         onSuccess: () => {
@@ -89,7 +152,9 @@ export const EditTaskForm = ({
   return (
     <Card className="w-full h-full border-none shadow-none">
       <CardHeader className="flex p-7">
-        <CardTitle className="text-xl font-bold">Edit Task</CardTitle>
+        <CardTitle className="text-xl font-bold">
+          {mode === "create" ? "Create a new task" : "Edit Task"}
+        </CardTitle>
       </CardHeader>
       <div className="px-7">
         <DottedSeparator />
@@ -98,7 +163,6 @@ export const EditTaskForm = ({
         <Form {...form}>
           <form onSubmit={form.handleSubmit(onSubmit)}>
             <div className="flex flex-col gap-y-4">
-              {/* Task Name */}
               <FormField
                 control={form.control}
                 name="name"
@@ -113,7 +177,6 @@ export const EditTaskForm = ({
                 )}
               />
 
-              {/* Type & Priority */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <FormField
                   control={form.control}
@@ -180,24 +243,16 @@ export const EditTaskForm = ({
                         <FormMessage />
                         <SelectContent>
                           <SelectItem value={TaskPriority.URGENT}>
-                            <span className="text-rose-600 font-medium">
-                              🔴 Urgent
-                            </span>
+                            <span className="text-rose-600 font-medium">🔴 Urgent</span>
                           </SelectItem>
                           <SelectItem value={TaskPriority.HIGH}>
-                            <span className="text-amber-600 font-medium">
-                              🟠 High
-                            </span>
+                            <span className="text-amber-600 font-medium">🟠 High</span>
                           </SelectItem>
                           <SelectItem value={TaskPriority.MEDIUM}>
-                            <span className="text-blue-600 font-medium">
-                              🔵 Medium
-                            </span>
+                            <span className="text-blue-600 font-medium">🔵 Medium</span>
                           </SelectItem>
                           <SelectItem value={TaskPriority.LOW}>
-                            <span className="text-emerald-600 font-medium">
-                              🟢 Low
-                            </span>
+                            <span className="text-emerald-600 font-medium">🟢 Low</span>
                           </SelectItem>
                           <SelectItem value={TaskPriority.NONE}>
                             <span className="text-muted-foreground">⚪ None</span>
@@ -209,7 +264,6 @@ export const EditTaskForm = ({
                 />
               </div>
 
-              {/* Due Date & Assignee */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <FormField
                   control={form.control}
@@ -225,6 +279,41 @@ export const EditTaskForm = ({
                   )}
                 />
 
+                <FormField
+                  control={form.control}
+                  name="status"
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>Status</FormLabel>
+                      <Select
+                        defaultValue={field.value}
+                        onValueChange={field.onChange}
+                      >
+                        <FormControl>
+                          <SelectTrigger>
+                            <SelectValue placeholder="Select status" />
+                          </SelectTrigger>
+                        </FormControl>
+                        <FormMessage />
+                        <SelectContent>
+                          <SelectItem value={TaskStatus.BACKLOG}>Backlog</SelectItem>
+                          <SelectItem value={TaskStatus.TODO}>Todo</SelectItem>
+                          <SelectItem value={TaskStatus.IN_PROGRESS}>In Progress</SelectItem>
+                          <SelectItem value={TaskStatus.IN_REVIEW}>In Review</SelectItem>
+                          <SelectItem value={TaskStatus.DONE}>Done</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </FormItem>
+                  )}
+                />
+              </div>
+
+              <div
+                className={cn(
+                  "grid gap-4",
+                  isCollegeGroupMode ? "grid-cols-1" : "grid-cols-1 md:grid-cols-2"
+                )}
+              >
                 <FormField
                   control={form.control}
                   name="assigneeId"
@@ -245,10 +334,7 @@ export const EditTaskForm = ({
                           {memberOptions.map((member) => (
                             <SelectItem key={member.id} value={member.id}>
                               <div className="flex items-center gap-x-2">
-                                <MemberAvatar
-                                  className="size-6"
-                                  name={member.name}
-                                />
+                                <MemberAvatar className="size-6" name={member.name} />
                                 {member.name}
                               </div>
                             </SelectItem>
@@ -258,81 +344,45 @@ export const EditTaskForm = ({
                     </FormItem>
                   )}
                 />
+
+                {!isCollegeGroupMode && (
+                  <FormField
+                    control={form.control}
+                    name="projectId"
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel>Project</FormLabel>
+                        <Select
+                          defaultValue={field.value}
+                          onValueChange={field.onChange}
+                        >
+                          <FormControl>
+                            <SelectTrigger>
+                              <SelectValue placeholder="Select project" />
+                            </SelectTrigger>
+                          </FormControl>
+                          <FormMessage />
+                          <SelectContent>
+                            {projectOptions.map((project) => (
+                              <SelectItem key={project.id} value={project.id}>
+                                <div className="flex items-center gap-x-2">
+                                  <ProjectAvatar
+                                    className="size-6"
+                                    name={project.name}
+                                    image={project.imageUrl}
+                                  />
+                                  {project.name}
+                                </div>
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </FormItem>
+                    )}
+                  />
+                )}
               </div>
 
-              {/* Status & Project */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <FormField
-                  control={form.control}
-                  name="status"
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel>Status</FormLabel>
-                      <Select
-                        defaultValue={field.value}
-                        onValueChange={field.onChange}
-                      >
-                        <FormControl>
-                          <SelectTrigger>
-                            <SelectValue placeholder="Select status" />
-                          </SelectTrigger>
-                        </FormControl>
-                        <FormMessage />
-                        <SelectContent>
-                          <SelectItem value={TaskStatus.BACKLOG}>
-                            Backlog
-                          </SelectItem>
-                          <SelectItem value={TaskStatus.TODO}>Todo</SelectItem>
-                          <SelectItem value={TaskStatus.IN_PROGRESS}>
-                            In Progress
-                          </SelectItem>
-                          <SelectItem value={TaskStatus.IN_REVIEW}>
-                            In Review
-                          </SelectItem>
-                          <SelectItem value={TaskStatus.DONE}>Done</SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </FormItem>
-                  )}
-                />
-
-                <FormField
-                  control={form.control}
-                  name="projectId"
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel>Project</FormLabel>
-                      <Select
-                        defaultValue={field.value}
-                        onValueChange={field.onChange}
-                      >
-                        <FormControl>
-                          <SelectTrigger>
-                            <SelectValue placeholder="Select project" />
-                          </SelectTrigger>
-                        </FormControl>
-                        <FormMessage />
-                        <SelectContent>
-                          {projectOptions.map((project) => (
-                            <SelectItem key={project.id} value={project.id}>
-                              <div className="flex items-center gap-x-2">
-                                <ProjectAvatar
-                                  className="size-6"
-                                  name={project.name}
-                                  image={project.imageUrl}
-                                />
-                                {project.name}
-                              </div>
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </FormItem>
-                  )}
-                />
-              </div>
-
-              {/* Sprint & Estimation */}
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                 {sprints.length > 0 && (
                   <FormField
@@ -347,13 +397,16 @@ export const EditTaskForm = ({
                         >
                           <FormControl>
                             <SelectTrigger>
-                              <SelectValue placeholder="Select sprint" />
+                              <SelectValue placeholder="Select sprint (optional)" />
                             </SelectTrigger>
                           </FormControl>
                           <FormMessage />
                           <SelectContent>
                             {sprints.map((sprint) => (
-                              <SelectItem key={sprint.$id || sprint.id} value={sprint.$id || sprint.id}>
+                              <SelectItem
+                                key={sprint.$id || sprint.id}
+                                value={sprint.$id || sprint.id}
+                              >
                                 {sprint.name} ({sprint.status})
                               </SelectItem>
                             ))}
@@ -377,9 +430,7 @@ export const EditTaskForm = ({
                           value={field.value ?? ""}
                           onChange={(e) =>
                             field.onChange(
-                              e.target.value === ""
-                                ? undefined
-                                : Number(e.target.value)
+                              e.target.value === "" ? undefined : Number(e.target.value)
                             )
                           }
                         />
@@ -402,9 +453,7 @@ export const EditTaskForm = ({
                           value={field.value ?? ""}
                           onChange={(e) =>
                             field.onChange(
-                              e.target.value === ""
-                                ? undefined
-                                : Number(e.target.value)
+                              e.target.value === "" ? undefined : Number(e.target.value)
                             )
                           }
                         />
@@ -415,7 +464,6 @@ export const EditTaskForm = ({
                 />
               </div>
 
-              {/* Description */}
               <FormField
                 control={form.control}
                 name="description"
@@ -425,7 +473,11 @@ export const EditTaskForm = ({
                     <FormControl>
                       <Textarea
                         {...field}
-                        placeholder="Provide details or specifications..."
+                        placeholder={
+                          mode === "create"
+                            ? "Provide details, acceptance criteria, or technical specs..."
+                            : "Provide details or specifications..."
+                        }
                         rows={3}
                         className="resize-none text-sm"
                       />
@@ -450,7 +502,13 @@ export const EditTaskForm = ({
               </Button>
               <Button disabled={isPending} type="submit" size="lg">
                 {isPending && <Loader2 className="mr-2 size-4 animate-spin" />}
-                {isPending ? "Saving..." : "Save Changes"}
+                {mode === "create"
+                  ? isPending
+                    ? "Creating..."
+                    : "Create Task"
+                  : isPending
+                  ? "Saving..."
+                  : "Save Changes"}
               </Button>
             </div>
           </form>

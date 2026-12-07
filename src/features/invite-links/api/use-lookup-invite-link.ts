@@ -1,4 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
+import { parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { client } from "@/lib/rpc";
 
 interface UseLookupInviteLinkProps {
@@ -6,24 +8,18 @@ interface UseLookupInviteLinkProps {
 }
 
 export const useLookupInviteLink = ({ code }: UseLookupInviteLinkProps) => {
-  const query = useQuery({
-    queryKey: ["invite-link", "lookup", code],
+  return useQuery({
+    enabled: Boolean(code),
+    retry: false,
+    queryKey: queryKeys.inviteLinks.lookup(code),
     queryFn: async () => {
-      const response = await client.api["invite-links"]["lookup"].$get({
+      const response = await client.api["invite-links"].lookup.$get({
         query: { code },
       });
-
-      if (!response.ok) {
-        const err = (await response.json().catch(() => null)) as { error?: string } | null;
-        throw new Error(err?.error || "Invalid or expired invite link");
-      }
-
-      const { data } = await response.json();
+      const { data } = await parseApiResponse<
+        Extract<Awaited<ReturnType<Awaited<ReturnType<(typeof client.api)["invite-links"]["lookup"]["$get"]>>["json"]>>, { data: unknown }>
+      >(response, "Invalid or expired invite link");
       return data;
     },
-    enabled: !!code,
-    retry: false,
   });
-
-  return query;
 };

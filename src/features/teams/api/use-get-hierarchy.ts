@@ -1,5 +1,13 @@
 import { useQuery } from "@tanstack/react-query";
+import { InferResponseType } from "hono";
+import { parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { client } from "@/lib/rpc";
+
+type HierarchyResponse = InferResponseType<
+  (typeof client.api.teams)["hierarchy"]["$get"],
+  200
+>;
 
 interface UseGetHierarchyProps {
   workspaceId?: string;
@@ -17,24 +25,19 @@ export interface HierarchyMember {
 }
 
 export const useGetHierarchy = ({ workspaceId }: UseGetHierarchyProps = {}) => {
-  const query = useQuery({
-    enabled: !!workspaceId,
-    queryKey: ["hierarchy", workspaceId],
+  return useQuery({
+    enabled: Boolean(workspaceId),
+    queryKey: queryKeys.teams.hierarchy(workspaceId || ""),
     queryFn: async () => {
       if (!workspaceId) return null;
-
       const response = await client.api.teams.hierarchy.$get({
         query: { workspaceId },
       });
-
-      if (!response.ok) {
-        throw new Error("Failed to fetch hierarchy");
-      }
-
-      const { data } = await response.json();
+      const { data } = await parseApiResponse<HierarchyResponse>(
+        response,
+        "Failed to fetch hierarchy"
+      );
       return data;
     },
   });
-
-  return query;
 };

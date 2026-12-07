@@ -92,10 +92,11 @@ export const TaskViewSwitcher = ({ hideProjectFilter }: TaskViewSwitcherProps) =
   const onKanbanChange = useCallback((
     tasks: { $id: string; status: TaskStatus; position: number }[]
   ) => {
+    if (!isReady) return;
     bulkUpdate({
       json: { tasks },
     });
-  }, [bulkUpdate]);
+  }, [bulkUpdate, isReady]);
 
   return (
     <Tabs

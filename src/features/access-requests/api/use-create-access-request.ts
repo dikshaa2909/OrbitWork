@@ -1,5 +1,5 @@
-import { toast } from "sonner";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { createApiMutation, parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { client } from "@/lib/rpc";
 
 interface CreateAccessRequestPayload {
@@ -11,30 +11,19 @@ interface CreateAccessRequestPayload {
   reason?: string;
 }
 
-export const useCreateAccessRequest = () => {
-  const queryClient = useQueryClient();
-
-  const mutation = useMutation({
-    mutationFn: async (json: CreateAccessRequestPayload) => {
-      const response = await client.api["access-requests"].$post({ json });
-
-      if (!response.ok) {
-        const err = (await response.json().catch(() => null)) as { error?: string } | null;
-        throw new Error(err?.error || "Failed to submit access request");
-      }
-
-      return await response.json();
-    },
-    onSuccess: () => {
-      toast.success("Access request submitted to workspace admins");
-      queryClient.invalidateQueries({ queryKey: ["access-requests", "mine"] });
-      queryClient.invalidateQueries({ queryKey: ["access-requests", "review"] });
-      queryClient.invalidateQueries({ queryKey: ["notifications"] });
-    },
-    onError: (err: Error) => {
-      toast.error(err.message || "Failed to submit access request");
-    },
-  });
-
-  return mutation;
-};
+export const useCreateAccessRequest = createApiMutation<
+  unknown,
+  CreateAccessRequestPayload
+>({
+  mutationFn: async (json) => {
+    const response = await client.api["access-requests"].$post({ json });
+    return parseApiResponse(response, "Failed to submit access request");
+  },
+  successMessage: "Access request submitted to workspace admins",
+  errorMessage: "Failed to submit access request",
+  invalidateKeys: [
+    queryKeys.accessRequests.mineAll(),
+    queryKeys.accessRequests.reviewAll(),
+    queryKeys.notifications.all(),
+  ],
+});

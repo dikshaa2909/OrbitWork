@@ -1,31 +1,27 @@
 import { useQuery } from "@tanstack/react-query";
+import { parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { client } from "@/lib/rpc";
-import { AcademicTeam } from "../types";
+import type { AcademicTeam } from "../types";
 
 interface UseGetTeamsProps {
   batchId?: string | null;
 }
 
 export const useGetAcademicTeams = ({ batchId }: UseGetTeamsProps = {}) => {
-  const query = useQuery({
-    enabled: !!batchId,
-    queryKey: ["college-teams", batchId],
+  return useQuery({
+    enabled: Boolean(batchId),
+    queryKey: queryKeys.college.teams(batchId || ""),
     queryFn: async () => {
       if (!batchId) return [];
-
-      const response = await client.api.college.batches[":batchId"].teams.$get({
+      const res = await client.api.college.batches[":batchId"].teams.$get({
         param: { batchId },
       });
-
-      if (!response.ok) {
-        throw new Error("Failed to fetch academic teams");
-      }
-
-      const { data } = await response.json();
-      return data as AcademicTeam[];
+      const { data } = await parseApiResponse<{ data: AcademicTeam[] }>(
+        res,
+        "Failed to fetch academic teams"
+      );
+      return data;
     },
   });
-
-  return query;
 };
-

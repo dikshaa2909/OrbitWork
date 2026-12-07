@@ -1,41 +1,29 @@
-import { toast } from "sonner";
 import { InferRequestType, InferResponseType } from "hono";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
-
+import { createApiMutation, parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { client } from "@/lib/rpc";
 
-type ResponseType = InferResponseType<typeof client.api.workspaces[":workspaceId"]["$patch"], 200>;
-type RequestType = InferRequestType<typeof client.api.workspaces[":workspaceId"]["$patch"]>;
+type ResponseType = InferResponseType<
+  (typeof client.api.workspaces)[":workspaceId"]["$patch"],
+  200
+>;
+type RequestType = InferRequestType<
+  (typeof client.api.workspaces)[":workspaceId"]["$patch"]
+>;
 
-export const useUpdateWorkspace = () => {
-  const queryClient = useQueryClient();
-
-  const mutation = useMutation<
-    ResponseType,
-    Error,
-    RequestType
-  >({
-    mutationFn: async ({ form, param }) => {
-      const response = await client.api.workspaces[":workspaceId"]["$patch"]({ form, param });
-
-      if (!response.ok) {
-        const errorData = (await response.json().catch(() => null)) as { error?: string } | null;
-        throw new Error(errorData?.error || "Failed to update workspace");
-      }
-
-      return await response.json();
-    },
-    onSuccess: ({ data }) => {
-      toast.success("Workspace updated");
-
-      queryClient.invalidateQueries({ queryKey: ["workspaces"] });
-      queryClient.invalidateQueries({ queryKey: ["workspace", data.$id] });
-      queryClient.invalidateQueries({ queryKey: ["workspace-bootstrap", data.$id] });
-    },
-    onError: (error) => {
-      toast.error(error.message || "Failed to update workspace");
-    }
-  });
-
-  return mutation;
-};
+export const useUpdateWorkspace = createApiMutation<ResponseType, RequestType>({
+  mutationFn: async ({ form, param }) => {
+    const response = await client.api.workspaces[":workspaceId"].$patch({
+      form,
+      param,
+    });
+    return parseApiResponse<ResponseType>(response, "Failed to update workspace");
+  },
+  successMessage: "Workspace updated",
+  errorMessage: "Failed to update workspace",
+  invalidateKeys: ({ data }) => [
+    queryKeys.workspaces.all(),
+    queryKeys.workspaces.detail(data.$id),
+    queryKeys.workspaces.bootstrapRoot(data.$id),
+  ],
+});

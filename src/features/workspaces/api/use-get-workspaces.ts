@@ -1,22 +1,17 @@
 import { useQuery } from "@tanstack/react-query";
-
+import { parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { client } from "@/lib/rpc";
 
 export const useGetWorkspaces = () => {
-  const query = useQuery({
-    queryKey: ["workspaces"],
+  return useQuery({
+    queryKey: queryKeys.workspaces.all(),
     queryFn: async () => {
       const response = await client.api.workspaces.$get();
-
-      if (!response.ok) {
-        throw new Error("Failted to fetch workspaces");
-      }
-
-      const { data } = await response.json();
-
+      const { data } = await parseApiResponse<{
+        data: Awaited<ReturnType<Awaited<ReturnType<typeof client.api.workspaces.$get>>["json"]>>["data"];
+      }>(response, "Failed to fetch workspaces");
       return data;
     },
   });
-
-  return query;
 };

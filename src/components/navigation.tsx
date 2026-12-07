@@ -35,10 +35,10 @@ export const Navigation = () => {
   const {
     workspace,
     isReady,
-    isCollege,
+    isCollegeMode,
     isHod,
-    isGuide,
-    isTeamLead,
+    isFacultyGuide,
+    isOfficialLead,
     isStudent,
   } = useWorkspaceContext({ workspaceId });
   const { canEditWorkspace, can } = usePermissions(workspaceId);
@@ -61,8 +61,8 @@ export const Navigation = () => {
   // Dynamic routes based on workspace archetype & academic persona
   let activeRoutes: RouteItem[] = [];
 
-  if (isCollege) {
-    if (isStudent || isTeamLead) {
+  if (isCollegeMode) {
+    if (isStudent || isOfficialLead) {
       // Students and Student Team Leads: dedicated workspace & team chat
       activeRoutes = [
         {
@@ -78,7 +78,7 @@ export const Navigation = () => {
           activeIcon: MessageSquare as unknown as typeof GoHomeFill,
         },
       ];
-    } else if (isGuide && !isHod) {
+    } else if (isFacultyGuide && !isHod) {
       // Faculty Guides: My Guided Groups, Reviews & Approvals, Team Chat
       activeRoutes = [
         {

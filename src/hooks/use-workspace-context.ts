@@ -4,6 +4,7 @@ import { useMemo } from "react";
 
 import { useWorkspaceBootstrap } from "@/features/workspaces/api/use-workspace-bootstrap";
 import { useWorkspaceId } from "@/features/workspaces/hooks/use-workspace-id";
+import { usePreviewRole } from "@/hooks/use-preview-role";
 import { MemberRole } from "@/features/members/types";
 
 interface UseWorkspaceContextOptions {
@@ -23,11 +24,13 @@ interface UseWorkspaceContextOptions {
 export const useWorkspaceContext = (options: UseWorkspaceContextOptions = {}) => {
   const paramWorkspaceId = useWorkspaceId();
   const workspaceId = options.workspaceId ?? paramWorkspaceId;
+  const { previewRoleId: storePreviewRoleId } = usePreviewRole();
+  const effectivePreviewRoleId = options.previewRoleId ?? storePreviewRoleId ?? undefined;
 
   const query = useWorkspaceBootstrap({
     workspaceId: workspaceId || undefined,
     projectId: options.projectId,
-    previewRoleId: options.previewRoleId,
+    previewRoleId: effectivePreviewRoleId,
   });
 
   return useMemo(() => {
@@ -38,16 +41,19 @@ export const useWorkspaceContext = (options: UseWorkspaceContextOptions = {}) =>
     const permissions = data?.permissions ?? {};
     const collegePersona = data?.collegePersona ?? null;
 
-    const isCollege = workspace?.type === "COLLEGE";
+    const isCollegeMode = workspace?.type === "COLLEGE";
+    const isCollege = isCollegeMode;
     const isStartup = Boolean(workspace && workspace.type !== "COLLEGE");
     const isDefault = isStartup;
 
     const persona = collegePersona?.persona ?? null;
-    const isHod = Boolean(isCollege && collegePersona?.isHod);
-    const isGuide = Boolean(isCollege && collegePersona?.isGuide);
-    const isTeamLead = Boolean(isCollege && collegePersona?.isTeamLead);
+    const isHod = Boolean(isCollegeMode && collegePersona?.isHod);
+    const isFacultyGuide = Boolean(isCollegeMode && collegePersona?.isGuide);
+    const isGuide = isFacultyGuide;
+    const isOfficialLead = Boolean(isCollegeMode && collegePersona?.isTeamLead);
+    const isTeamLead = isOfficialLead;
     const isStudent = Boolean(
-      isCollege && (collegePersona?.isStudent || collegePersona?.isTeamLead)
+      isCollegeMode && (collegePersona?.isStudent || collegePersona?.isTeamLead)
     );
 
     const isAdmin = Boolean(
@@ -82,11 +88,14 @@ export const useWorkspaceContext = (options: UseWorkspaceContextOptions = {}) =>
       isPreview: Boolean(data?.isPreview),
       collegePersona,
       persona,
+      isCollegeMode,
       isCollege,
       isStartup,
       isDefault,
       isHod,
+      isFacultyGuide,
       isGuide,
+      isOfficialLead,
       isTeamLead,
       isStudent,
       isAdmin,

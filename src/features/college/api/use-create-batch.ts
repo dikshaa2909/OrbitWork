@@ -1,6 +1,6 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { InferRequestType, InferResponseType } from "hono";
-import { toast } from "sonner";
+import { createApiMutation, parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { client } from "@/lib/rpc";
 
 type ResponseType = InferResponseType<
@@ -11,36 +11,18 @@ type RequestType = InferRequestType<
   (typeof client.api.college.workspaces)[":workspaceId"]["batches"]["$post"]
 >;
 
-export const useCreateBatch = () => {
-  const queryClient = useQueryClient();
-
-  const mutation = useMutation<ResponseType, Error, RequestType>({
-    mutationFn: async ({ param, json }) => {
-      const response = await client.api.college.workspaces[":workspaceId"].batches.$post({
-        param,
-        json,
-      });
-
-      if (!response.ok) {
-        const errorData = (await response.json().catch(() => null)) as {
-          error?: string;
-        } | null;
-        throw new Error(errorData?.error || "Failed to create batch");
-      }
-
-      return await response.json();
-    },
-    onSuccess: (_, variables) => {
-      toast.success("Academic batch created");
-      queryClient.invalidateQueries({
-        queryKey: ["college-batches", variables.param.workspaceId],
-      });
-    },
-    onError: (err) => {
-      toast.error(err.message || "Failed to create batch");
-    },
-  });
-
-  return mutation;
-};
-
+export const useCreateBatch = createApiMutation<ResponseType, RequestType>({
+  mutationFn: async ({ param, json }) => {
+    const res = await client.api.college.workspaces[":workspaceId"].batches.$post({
+      param,
+      json,
+    });
+    return parseApiResponse<ResponseType>(res, "Failed to create batch");
+  },
+  successMessage: "Academic batch created",
+  errorMessage: "Failed to create batch",
+  invalidateKeys: (_, variables) => [
+    queryKeys.college.batches(variables.param.workspaceId),
+    queryKeys.college.guideDashboardAll(),
+  ],
+});

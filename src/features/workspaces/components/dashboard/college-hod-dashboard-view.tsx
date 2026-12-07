@@ -31,8 +31,7 @@ import { InviteFacultyDialog } from "@/features/college/components/invite-facult
 import { useGetBatches } from "@/features/college/api/use-get-batches";
 import { useGetBatchOverview } from "@/features/college/api/use-get-batch-overview";
 import { useGetMembers } from "@/features/members/api/use-get-members";
-import { getGroupProgress } from "@/features/college/utils";
-import { escapeCsvCell } from "@/lib/sanitize";
+import { downloadCsvMarksheet, getGroupProgress } from "@/features/college/utils";
 import { Workspace } from "@/features/workspaces/types";
 import { Batch } from "@/features/college/types";
 
@@ -110,58 +109,7 @@ export const CollegeHodDashboardView: React.FC<CollegeHodDashboardViewProps> = (
     try {
       setIsExporting(true);
       toast.loading("Generating department grade sheet...", { id: "export-sheet" });
-      const res = await fetch(`/api/college/batches/${activeBatch.id}/export-sheet`);
-      if (!res.ok) throw new Error("Failed to export grade sheet");
-
-      const json = await res.json();
-      const { milestoneHeaders = [], rows = [] } = json?.data || {};
-
-      // Format as CSV
-      const headers = [
-        "Team Code",
-        "Project Title",
-        "Members",
-        "Guides",
-        ...milestoneHeaders,
-        "Total Marks",
-      ];
-      const csvLines = [
-        headers.map(escapeCsvCell).join(","),
-        ...rows.map(
-          (r: {
-            teamCode?: string;
-            title?: string;
-            memberCount?: number;
-            guideCount?: number;
-            milestones?: Record<string, number>;
-            totalMarks?: number;
-          }) => {
-            const milestoneVals = (milestoneHeaders as string[]).map(
-              (h) => r.milestones?.[h] ?? 0
-            );
-            return [
-              r.teamCode || "",
-              r.title || "",
-              r.memberCount ?? 0,
-              r.guideCount ?? 0,
-              ...milestoneVals,
-              r.totalMarks ?? 0,
-            ]
-              .map(escapeCsvCell)
-              .join(",");
-          }
-        ),
-      ];
-
-      const blob = new Blob([csvLines.join("\n")], { type: "text/csv;charset=utf-8;" });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.setAttribute("download", `Department_Grade_Sheet_${activeBatch.name || "Batch"}.csv`);
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-
+      await downloadCsvMarksheet(activeBatch.id);
       toast.success("Department grade sheet exported successfully!", { id: "export-sheet" });
     } catch {
       toast.error("Failed to export grade sheet", { id: "export-sheet" });

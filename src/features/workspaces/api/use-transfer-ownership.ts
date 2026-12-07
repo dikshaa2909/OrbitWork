@@ -1,6 +1,5 @@
-import { toast } from "sonner";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
-
+import { createApiMutation, parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { client } from "@/lib/rpc";
 
 interface UseTransferOwnershipProps {
@@ -12,41 +11,27 @@ interface UseTransferOwnershipProps {
   };
 }
 
-export const useTransferOwnership = () => {
-  const queryClient = useQueryClient();
-
-  const mutation = useMutation<
-    { success: boolean; message: string },
-    Error,
-    UseTransferOwnershipProps
-  >({
-    mutationFn: async ({ param, json }) => {
-      const response = await client.api.workspaces[":workspaceId"]["transfer-ownership"].$post({
-        param,
-        json,
-      });
-
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => null);
-        throw new Error(
-          (errorData as { error?: string })?.error || "Failed to transfer ownership"
-        );
-      }
-
-      return await response.json();
-    },
-    onSuccess: (_, variables) => {
-      toast.success("Workspace ownership transferred");
-      queryClient.invalidateQueries({ queryKey: ["workspaces"] });
-      queryClient.invalidateQueries({ queryKey: ["workspace", variables.param.workspaceId] });
-      queryClient.invalidateQueries({ queryKey: ["workspace-bootstrap", variables.param.workspaceId] });
-      queryClient.invalidateQueries({ queryKey: ["members", variables.param.workspaceId] });
-      queryClient.invalidateQueries({ queryKey: ["current-member", variables.param.workspaceId] });
-    },
-    onError: (error) => {
-      toast.error(error.message || "Failed to transfer ownership");
-    },
-  });
-
-  return mutation;
-};
+export const useTransferOwnership = createApiMutation<
+  { success: boolean; message: string },
+  UseTransferOwnershipProps
+>({
+  mutationFn: async ({ param, json }) => {
+    const response = await client.api.workspaces[":workspaceId"]["transfer-ownership"].$post({
+      param,
+      json,
+    });
+    return parseApiResponse<{ success: boolean; message: string }>(
+      response,
+      "Failed to transfer ownership"
+    );
+  },
+  successMessage: "Workspace ownership transferred",
+  errorMessage: "Failed to transfer ownership",
+  invalidateKeys: (_, variables) => [
+    queryKeys.workspaces.all(),
+    queryKeys.workspaces.detail(variables.param.workspaceId),
+    queryKeys.workspaces.bootstrapRoot(variables.param.workspaceId),
+    queryKeys.members.list(variables.param.workspaceId),
+    queryKeys.members.current(variables.param.workspaceId),
+  ],
+});

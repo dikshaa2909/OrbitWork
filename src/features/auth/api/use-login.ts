@@ -4,6 +4,8 @@ import { InferRequestType, InferResponseType } from "hono";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 
 import { client } from "@/lib/rpc";
+import { parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { safeRedirectPath } from "@/lib/sanitize";
 
 type ResponseType = InferResponseType<typeof client.api.auth.login["$post"]>;
@@ -21,19 +23,14 @@ export const useLogin = () => {
   >({
     mutationFn: async ({ json }) => {
       const response = await client.api.auth.login["$post"]({ json });
-
-      if (!response.ok) {
-        throw new Error("Failed to login");
-      }
-
-      return await response.json();
+      return parseApiResponse<ResponseType>(response, "Failed to login");
     },
     onSuccess: () => {
       toast.success("Logged in");
       const redirectUrl = safeRedirectPath(searchParams.get("redirect"));
       router.push(redirectUrl);
       router.refresh();
-      queryClient.invalidateQueries({ queryKey: ["current"] });
+      queryClient.invalidateQueries({ queryKey: queryKeys.auth.current() });
     },
     onError: () => {
       toast.error("Failed to log in");

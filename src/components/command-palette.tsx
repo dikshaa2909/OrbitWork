@@ -24,7 +24,7 @@ import {
 import { useWorkspaceId } from "@/features/workspaces/hooks/use-workspace-id";
 import { useGetProjects } from "@/features/projects/api/use-get-projects";
 import { useGetTasks } from "@/features/tasks/api/use-get-tasks";
-import { useGetWorkspace } from "@/features/workspaces/api/use-get-workspace";
+import { useWorkspaceContext } from "@/hooks/use-workspace-context";
 import { useCreateTaskModal } from "@/features/tasks/hooks/use-create-task-modal";
 import { useCreateProjectModal } from "@/features/projects/hooks/use-create-project-modal";
 import { ProjectAvatar } from "@/features/projects/components/project-avatar";
@@ -48,10 +48,20 @@ export function CommandPalette() {
   });
   const tasks = tasksData?.documents || [];
 
-  const { data: workspace } = useGetWorkspace({
-    workspaceId: workspaceId || "",
-  });
-  const isCollege = workspace?.type === "COLLEGE";
+  const {
+    isReady,
+    isCollegeMode,
+    isHod,
+    isFacultyGuide,
+    can,
+  } = useWorkspaceContext({ workspaceId: workspaceId || "" });
+  const canCreateTask = isReady && can("tasks:create");
+  const canCreateProject = isReady && can("projects:create");
+  const canManageMembers =
+    isReady && (can("invites:manage") || can("members:view") || can("members:invite"));
+  const canReviewRequests = isReady && can("requests:review");
+  const canManageRoles = isReady && (can("roles:manage") || can("workspace:settings.edit"));
+  const canEditWorkspace = isReady && can("workspace:settings.edit");
 
   React.useEffect(() => {
     const down = (e: KeyboardEvent) => {
@@ -129,7 +139,7 @@ export function CommandPalette() {
                   heading="Quick Actions"
                   className="text-xs font-semibold text-muted-foreground px-2 py-1.5 [&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1.5 [&_[cmdk-group-heading]]:text-xs [&_[cmdk-group-heading]]:font-semibold [&_[cmdk-group-heading]]:text-muted-foreground"
                 >
-                  {isCollege ? (
+                  {isReady && isCollegeMode && (isHod || isFacultyGuide) ? (
                     <>
                       <Command.Item
                         onSelect={() =>
@@ -182,29 +192,33 @@ export function CommandPalette() {
                         <span>Review Milestones & Rubrics</span>
                       </Command.Item>
                     </>
-                  ) : (
+                  ) : isReady && !isCollegeMode ? (
                     <>
-                      <Command.Item
-                        onSelect={() =>
-                          runCommand(() => openCreateTask())
-                        }
-                        className="relative flex cursor-pointer select-none items-center gap-2 rounded-md px-2 py-2 text-sm outline-none aria-selected:bg-accent aria-selected:text-accent-foreground hover:bg-accent"
-                      >
-                        <PlusCircle className="size-4 text-indigo-500" />
-                        <span>Create New Task</span>
-                      </Command.Item>
-                      <Command.Item
-                        onSelect={() =>
-                          runCommand(() => openCreateProject())
-                        }
-                        className="relative flex cursor-pointer select-none items-center gap-2 rounded-md px-2 py-2 text-sm outline-none aria-selected:bg-accent aria-selected:text-accent-foreground hover:bg-accent"
-                      >
-                        <FolderKanban className="size-4 text-emerald-500" />
-                        <span>Create New Project</span>
-                      </Command.Item>
+                      {canCreateTask && (
+                        <Command.Item
+                          onSelect={() =>
+                            runCommand(() => openCreateTask())
+                          }
+                          className="relative flex cursor-pointer select-none items-center gap-2 rounded-md px-2 py-2 text-sm outline-none aria-selected:bg-accent aria-selected:text-accent-foreground hover:bg-accent"
+                        >
+                          <PlusCircle className="size-4 text-indigo-500" />
+                          <span>Create New Task</span>
+                        </Command.Item>
+                      )}
+                      {canCreateProject && (
+                        <Command.Item
+                          onSelect={() =>
+                            runCommand(() => openCreateProject())
+                          }
+                          className="relative flex cursor-pointer select-none items-center gap-2 rounded-md px-2 py-2 text-sm outline-none aria-selected:bg-accent aria-selected:text-accent-foreground hover:bg-accent"
+                        >
+                          <FolderKanban className="size-4 text-emerald-500" />
+                          <span>Create New Project</span>
+                        </Command.Item>
+                      )}
                     </>
-                  )}
-                  {workspaceId && (
+                  ) : null}
+                  {workspaceId && canManageMembers && (
                     <Command.Item
                       onSelect={() =>
                         runCommand(() =>
@@ -236,17 +250,19 @@ export function CommandPalette() {
                       <LayoutDashboard className="size-4" />
                       <span>Workspace Dashboard</span>
                     </Command.Item>
-                    <Command.Item
-                      onSelect={() =>
-                        runCommand(() =>
-                          router.push(`/workspaces/${workspaceId}/tasks`)
-                        )
-                      }
-                      className="relative flex cursor-pointer select-none items-center gap-2 rounded-md px-2 py-2 text-sm outline-none aria-selected:bg-accent aria-selected:text-accent-foreground hover:bg-accent"
-                    >
-                      <CheckSquare className="size-4" />
-                      <span>Tasks & Kanban</span>
-                    </Command.Item>
+                    {isReady && (!isCollegeMode || isHod || isFacultyGuide) && (
+                      <Command.Item
+                        onSelect={() =>
+                          runCommand(() =>
+                            router.push(`/workspaces/${workspaceId}/tasks`)
+                          )
+                        }
+                        className="relative flex cursor-pointer select-none items-center gap-2 rounded-md px-2 py-2 text-sm outline-none aria-selected:bg-accent aria-selected:text-accent-foreground hover:bg-accent"
+                      >
+                        <CheckSquare className="size-4" />
+                        <span>Tasks & Kanban</span>
+                      </Command.Item>
+                    )}
                     <Command.Item
                       onSelect={() =>
                         runCommand(() =>
@@ -269,46 +285,52 @@ export function CommandPalette() {
                       <Users className="size-4" />
                       <span>Teams & Organization Chart</span>
                     </Command.Item>
-                    <Command.Item
-                      onSelect={() =>
-                        runCommand(() =>
-                          router.push(`/workspaces/${workspaceId}/requests`)
-                        )
-                      }
-                      className="relative flex cursor-pointer select-none items-center gap-2 rounded-md px-2 py-2 text-sm outline-none aria-selected:bg-accent aria-selected:text-accent-foreground hover:bg-accent"
-                    >
-                      <Shield className="size-4" />
-                      <span>Access Requests</span>
-                    </Command.Item>
-                    <Command.Item
-                      onSelect={() =>
-                        runCommand(() =>
-                          router.push(
-                            `/workspaces/${workspaceId}/settings/roles`
+                    {canReviewRequests && (
+                      <Command.Item
+                        onSelect={() =>
+                          runCommand(() =>
+                            router.push(`/workspaces/${workspaceId}/requests`)
                           )
-                        )
-                      }
-                      className="relative flex cursor-pointer select-none items-center gap-2 rounded-md px-2 py-2 text-sm outline-none aria-selected:bg-accent aria-selected:text-accent-foreground hover:bg-accent"
-                    >
-                      <Layers className="size-4" />
-                      <span>Roles & Permissions Matrix</span>
-                    </Command.Item>
-                    <Command.Item
-                      onSelect={() =>
-                        runCommand(() =>
-                          router.push(`/workspaces/${workspaceId}/settings`)
-                        )
-                      }
-                      className="relative flex cursor-pointer select-none items-center gap-2 rounded-md px-2 py-2 text-sm outline-none aria-selected:bg-accent aria-selected:text-accent-foreground hover:bg-accent"
-                    >
-                      <Settings className="size-4" />
-                      <span>Workspace Settings</span>
-                    </Command.Item>
+                        }
+                        className="relative flex cursor-pointer select-none items-center gap-2 rounded-md px-2 py-2 text-sm outline-none aria-selected:bg-accent aria-selected:text-accent-foreground hover:bg-accent"
+                      >
+                        <Shield className="size-4" />
+                        <span>Access Requests</span>
+                      </Command.Item>
+                    )}
+                    {canManageRoles && (
+                      <Command.Item
+                        onSelect={() =>
+                          runCommand(() =>
+                            router.push(
+                              `/workspaces/${workspaceId}/settings/roles`
+                            )
+                          )
+                        }
+                        className="relative flex cursor-pointer select-none items-center gap-2 rounded-md px-2 py-2 text-sm outline-none aria-selected:bg-accent aria-selected:text-accent-foreground hover:bg-accent"
+                      >
+                        <Layers className="size-4" />
+                        <span>Roles & Permissions Matrix</span>
+                      </Command.Item>
+                    )}
+                    {canEditWorkspace && (
+                      <Command.Item
+                        onSelect={() =>
+                          runCommand(() =>
+                            router.push(`/workspaces/${workspaceId}/settings`)
+                          )
+                        }
+                        className="relative flex cursor-pointer select-none items-center gap-2 rounded-md px-2 py-2 text-sm outline-none aria-selected:bg-accent aria-selected:text-accent-foreground hover:bg-accent"
+                      >
+                        <Settings className="size-4" />
+                        <span>Workspace Settings</span>
+                      </Command.Item>
+                    )}
                   </Command.Group>
                 )}
 
                 {/* Projects */}
-                {projects.length > 0 && workspaceId && (
+                {isReady && (!isCollegeMode || isHod || isFacultyGuide) && projects.length > 0 && workspaceId && (
                   <Command.Group
                     heading="Projects"
                     className="text-xs font-semibold text-muted-foreground px-2 py-1.5 [&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1.5 [&_[cmdk-group-heading]]:text-xs [&_[cmdk-group-heading]]:font-semibold [&_[cmdk-group-heading]]:text-muted-foreground"

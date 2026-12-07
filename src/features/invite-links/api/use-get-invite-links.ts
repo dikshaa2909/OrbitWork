@@ -1,4 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
+import { parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { client } from "@/lib/rpc";
 
 interface UseGetInviteLinksProps {
@@ -6,22 +8,17 @@ interface UseGetInviteLinksProps {
 }
 
 export const useGetInviteLinks = ({ workspaceId }: UseGetInviteLinksProps) => {
-  const query = useQuery({
-    queryKey: ["invite-links", workspaceId],
+  return useQuery({
+    enabled: Boolean(workspaceId),
+    queryKey: queryKeys.inviteLinks.list(workspaceId),
     queryFn: async () => {
       const response = await client.api["invite-links"].$get({
         query: { workspaceId },
       });
-
-      if (!response.ok) {
-        throw new Error("Failed to fetch invite links");
-      }
-
-      const { data } = await response.json();
+      const { data } = await parseApiResponse<
+        Extract<Awaited<ReturnType<Awaited<ReturnType<(typeof client.api)["invite-links"]["$get"]>>["json"]>>, { data: unknown }>
+      >(response, "Failed to fetch invite links");
       return data;
     },
-    enabled: !!workspaceId,
   });
-
-  return query;
 };

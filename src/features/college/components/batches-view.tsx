@@ -3,7 +3,7 @@
 import React, { useState, useEffect } from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
-import { escapeCsvCell } from "@/lib/sanitize";
+import { downloadCsvMarksheet } from "@/features/college/utils";
 import { useSearchParams } from "next/navigation";
 import {
   GraduationCap,
@@ -148,37 +148,7 @@ export const BatchesView: React.FC<BatchesViewProps> = ({ workspaceId }) => {
     if (!selectedBatch) return;
 
     try {
-      const res = await fetch(`/api/college/batches/${selectedBatch.id}/export-sheet`);
-      const json = await res.json();
-      if (!json?.data) throw new Error("No data returned");
-
-      const { batchName, department, academicYear, milestoneHeaders, rows } = json.data;
-
-      // Construct CSV
-      const headers = ["Team Code", "Project Title", "Members", "Guides", ...milestoneHeaders, "Total Marks"];
-      const csvRows = [headers.map(escapeCsvCell).join(",")];
-
-      for (const r of rows) {
-        const milestoneVals = milestoneHeaders.map((h: string) => r.milestones[h] || 0);
-        const row = [
-          r.teamCode,
-          r.title,
-          r.memberCount,
-          r.guideCount,
-          ...milestoneVals,
-          r.totalMarks,
-        ];
-        csvRows.push(row.map(escapeCsvCell).join(","));
-      }
-
-      const csvContent = "data:text/csv;charset=utf-8," + encodeURIComponent(csvRows.join("\n"));
-      const link = document.createElement("a");
-      link.setAttribute("href", csvContent);
-      link.setAttribute("download", `${batchName}_${department}_${academicYear}_Marksheet.csv`);
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-
+      await downloadCsvMarksheet(selectedBatch.id);
       toast.success("Consolidated grade sheet downloaded");
     } catch {
       toast.error("Failed to generate export sheet");

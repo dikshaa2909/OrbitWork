@@ -6,7 +6,7 @@ import { useGetMembers } from "@/features/members/api/use-get-members";
 import { useGetProjects } from "@/features/projects/api/use-get-projects";
 import { useWorkspaceId } from "@/features/workspaces/hooks/use-workspace-id";
 
-import { EditTaskForm } from "./edit-task-form";
+import { TaskForm } from "./task-form";
 
 import { useGetTask } from "../api/use-get-task";
 
@@ -56,7 +56,8 @@ export const EditTaskFormWrapper = ({
   }
 
   return (
-    <EditTaskForm
+    <TaskForm
+      mode="edit"
       onCancel={onCancel}
       initialValues={initialValues}
       projectOptions={projectOptions ?? []}

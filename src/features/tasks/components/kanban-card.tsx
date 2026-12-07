@@ -1,55 +1,21 @@
 import React, { memo } from "react";
 import Link from "next/link";
-import {
-  MoreHorizontal,
-  Bug,
-  CheckSquare,
-  Bookmark,
-  Zap,
-  Clock,
-  AlertCircle,
-  CheckCircle2,
-} from "lucide-react";
+import { AlertCircle, CheckCircle2, Clock, MoreHorizontal } from "lucide-react";
 
-import { useWorkspaceId } from "@/features/workspaces/hooks/use-workspace-id";
+import { DottedSeparator } from "@/components/dotted-separator";
 import { MemberAvatar } from "@/features/members/components/member-avatar";
 import { ProjectAvatar } from "@/features/projects/components/project-avatar";
-import { DottedSeparator } from "@/components/dotted-separator";
+import { useWorkspaceId } from "@/features/workspaces/hooks/use-workspace-id";
 
 import { TaskDate } from "./task-date";
 import { TaskActions } from "./task-actions";
+import { TaskPriorityDot, TaskTypeIcon } from "./task-badges";
 
-import { Task, TaskPriority, TaskType } from "../types";
+import { Task } from "../types";
 
 interface KanbanCardProps {
   task: Task;
 }
-
-const getTypeIcon = (type?: TaskType) => {
-  switch (type) {
-    case TaskType.BUG:
-      return <Bug className="size-3.5 text-rose-500 shrink-0" />;
-    case TaskType.STORY:
-      return <Bookmark className="size-3.5 text-emerald-500 shrink-0" />;
-    case TaskType.EPIC:
-      return <Zap className="size-3.5 text-purple-500 shrink-0" />;
-    default:
-      return <CheckSquare className="size-3.5 text-blue-500 shrink-0" />;
-  }
-};
-
-const getPriorityDot = (priority?: TaskPriority) => {
-  switch (priority) {
-    case TaskPriority.URGENT:
-      return <span className="size-2 rounded-full bg-rose-500" title="Urgent" />;
-    case TaskPriority.HIGH:
-      return <span className="size-2 rounded-full bg-amber-500" title="High" />;
-    case TaskPriority.LOW:
-      return <span className="size-2 rounded-full bg-emerald-500" title="Low" />;
-    default:
-      return <span className="size-2 rounded-full bg-blue-500" title="Medium" />;
-  }
-};
 
 export const KanbanCard = memo(({ task }: KanbanCardProps) => {
   const workspaceId = useWorkspaceId();
@@ -62,7 +28,9 @@ export const KanbanCard = memo(({ task }: KanbanCardProps) => {
           href={`/workspaces/${workspaceId}/tasks/${taskId}`}
           className="flex items-start gap-x-1.5 flex-1 min-w-0 group cursor-pointer"
         >
-          <div className="mt-0.5">{getTypeIcon(task.type)}</div>
+          <div className="mt-0.5">
+            <TaskTypeIcon type={task.type} className="size-3.5 shrink-0" />
+          </div>
           <p className="text-sm font-medium text-foreground line-clamp-2 leading-snug group-hover:text-primary transition">
             {task.name}
           </p>
@@ -73,7 +41,7 @@ export const KanbanCard = memo(({ task }: KanbanCardProps) => {
       </div>
 
       <div className="flex items-center gap-x-2 flex-wrap text-xs text-muted-foreground">
-        {getPriorityDot(task.priority)}
+        <TaskPriorityDot priority={task.priority} />
         {task.storyPoints !== null && task.storyPoints !== undefined && (
           <span className="px-1.5 py-0.5 rounded bg-muted text-[10px] font-semibold text-muted-foreground">
             {task.storyPoints} pts

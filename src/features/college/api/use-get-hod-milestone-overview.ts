@@ -1,6 +1,8 @@
 import { useQuery } from "@tanstack/react-query";
+import { parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { client } from "@/lib/rpc";
-import { HodMilestoneOverviewResponse } from "../types";
+import type { HodMilestoneOverviewResponse } from "../types";
 
 interface UseGetHodMilestoneOverviewProps {
   batchId?: string | null;
@@ -9,25 +11,19 @@ interface UseGetHodMilestoneOverviewProps {
 export const useGetHodMilestoneOverview = ({
   batchId,
 }: UseGetHodMilestoneOverviewProps) => {
-  const query = useQuery({
-    queryKey: ["hod-milestone-overview", batchId],
+  return useQuery({
+    enabled: Boolean(batchId),
+    queryKey: queryKeys.college.hodMilestoneOverview(batchId || ""),
     queryFn: async (): Promise<HodMilestoneOverviewResponse | null> => {
       if (!batchId) return null;
-
-      const response = await client.api.college["batches"][":batchId"]["hod-milestone-overview"].$get({
+      const res = await client.api.college.batches[":batchId"]["hod-milestone-overview"].$get({
         param: { batchId },
       });
-
-      if (!response.ok) {
-        throw new Error("Failed to fetch department milestone overview");
-      }
-
-      const { data } = await response.json();
-      return data as unknown as HodMilestoneOverviewResponse;
+      const { data } = await parseApiResponse<{ data: HodMilestoneOverviewResponse }>(
+        res,
+        "Failed to fetch department milestone overview"
+      );
+      return data;
     },
-    enabled: Boolean(batchId),
   });
-
-  return query;
 };
-

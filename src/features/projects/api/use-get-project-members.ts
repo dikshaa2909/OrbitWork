@@ -1,4 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
+import { parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { client } from "@/lib/rpc";
 import { Member } from "@/features/members/types";
 import { Role } from "@/features/roles/types";
@@ -17,25 +19,22 @@ export interface ProjectMemberOverride {
   role?: Role | null;
 }
 
-export const useGetProjectMembers = ({ projectId }: UseGetProjectMembersProps = {}) => {
-  const query = useQuery({
-    enabled: !!projectId,
-    queryKey: ["project-members", projectId],
+export const useGetProjectMembers = ({
+  projectId,
+}: UseGetProjectMembersProps = {}) => {
+  return useQuery({
+    enabled: Boolean(projectId),
+    queryKey: queryKeys.projects.members(projectId || ""),
     queryFn: async () => {
       if (!projectId) return [];
-
-      const response = await client.api.projects[":projectId"]["members"].$get({
+      const response = await client.api.projects[":projectId"].members.$get({
         param: { projectId },
       });
-
-      if (!response.ok) {
-        throw new Error("Failed to fetch project members");
-      }
-
-      const { data } = await response.json();
-      return data as ProjectMemberOverride[];
+      const { data } = await parseApiResponse<{ data: ProjectMemberOverride[] }>(
+        response,
+        "Failed to fetch project members"
+      );
+      return data;
     },
   });
-
-  return query;
 };

@@ -3,26 +3,10 @@
 import React, { useState } from "react";
 import { formatDistanceToNow } from "date-fns";
 import { X, Send } from "lucide-react";
-import dynamic from "next/dynamic";
-
 import { Button } from "@/components/ui/button";
 import { MemberAvatar } from "@/features/members/components/member-avatar";
+import { DynamicRichTextEditor as RichTextEditor } from "@/components/editor/dynamic-rich-text-editor";
 import { RichTextViewer } from "@/components/editor/rich-text-viewer";
-
-const RichTextEditor = dynamic(
-  () =>
-    import("@/components/editor/rich-text-editor").then(
-      (mod) => mod.RichTextEditor
-    ),
-  {
-    ssr: false,
-    loading: () => (
-      <div className="h-20 w-full bg-muted/20 border rounded-md animate-pulse p-3 text-xs text-muted-foreground flex items-center justify-center">
-        Loading editor...
-      </div>
-    ),
-  }
-);
 import { useSendMessage } from "../api/use-send-message";
 import { useGetMessages } from "../api/use-get-messages";
 import { Message } from "../types";

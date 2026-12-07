@@ -1,10 +1,8 @@
 "use client";
 
 import { z } from "zod";
-import { useState, useRef } from "react";
-import Image from "next/image";
+import { useState } from "react";
 import {
-  ImageIcon,
   Loader2,
   Rocket,
   GraduationCap,
@@ -24,9 +22,9 @@ import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
-import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { DottedSeparator } from "@/components/dotted-separator";
+import { ImageUploadField } from "@/components/image-upload-field";
 import {
   Card,
   CardContent,
@@ -54,7 +52,6 @@ interface CreateWorkspaceFormProps {
 export const CreateWorkspaceForm = ({ onCancel }: CreateWorkspaceFormProps) => {
   const router = useRouter();
   const { mutate, isPending } = useCreateWorkspace();
-  const inputRef = useRef<HTMLInputElement>(null);
 
   // Step 1: Archetype Selection, Step 2: Workspace Details
   const [step, setStep] = useState<1 | 2>(1);
@@ -100,13 +97,6 @@ export const CreateWorkspaceForm = ({ onCancel }: CreateWorkspaceFormProps) => {
         },
       }
     );
-  };
-
-  const handleImageChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      form.setValue("image", file);
-    }
   };
 
   return (
@@ -375,72 +365,22 @@ export const CreateWorkspaceForm = ({ onCancel }: CreateWorkspaceFormProps) => {
                   control={form.control}
                   name="image"
                   render={({ field }) => (
-                    <div className="flex flex-col gap-y-2 pt-2">
-                      <FormLabel className="font-semibold text-xs uppercase tracking-wider text-muted-foreground">
-                        {selectedType === "COLLEGE" ? "Department Crest / Logo (Optional)" : "Workspace Logo (Optional)"}
-                      </FormLabel>
-                      <div className="flex items-center gap-x-4">
-                        {field.value ? (
-                          <div className="size-14 relative rounded-xl overflow-hidden border">
-                            <Image
-                              alt="Workspace Logo"
-                              fill
-                              className="object-cover"
-                              src={
-                                field.value instanceof File
-                                  ? URL.createObjectURL(field.value)
-                                  : field.value
-                              }
-                            />
-                          </div>
-                        ) : (
-                          <Avatar className="size-14 rounded-xl border bg-muted flex items-center justify-center">
-                            <AvatarFallback className="rounded-xl">
-                              <Building className="size-6 text-muted-foreground" />
-                            </AvatarFallback>
-                          </Avatar>
-                        )}
-                        <div className="flex flex-col gap-1">
-                          <input
-                            className="hidden"
-                            type="file"
-                            accept=".jpg, .png, .jpeg, .svg"
-                            ref={inputRef}
-                            onChange={handleImageChange}
-                            disabled={isPending}
-                          />
-                          {field.value ? (
-                            <Button
-                              type="button"
-                              disabled={isPending}
-                              variant="destructive"
-                              size="xs"
-                              className="w-fit"
-                              onClick={() => {
-                                field.onChange(null);
-                                if (inputRef.current) inputRef.current.value = "";
-                              }}
-                            >
-                              Remove Image
-                            </Button>
-                          ) : (
-                            <Button
-                              type="button"
-                              disabled={isPending}
-                              variant="outline"
-                              size="xs"
-                              className="w-fit font-medium"
-                              onClick={() => inputRef.current?.click()}
-                            >
-                              <ImageIcon className="size-3.5 mr-1.5" />
-                              Upload Image
-                            </Button>
-                          )}
-                          <p className="text-[11px] text-muted-foreground">
-                            PNG, JPG or SVG up to 2MB
-                          </p>
-                        </div>
-                      </div>
+                    <div className="pt-2">
+                      <ImageUploadField
+                        value={field.value}
+                        onChange={(val) => field.onChange(val ?? null)}
+                        label={
+                          selectedType === "COLLEGE"
+                            ? "Department Crest / Logo (Optional)"
+                            : "Workspace Logo (Optional)"
+                        }
+                        helperText="PNG, JPG or WEBP up to 2MB"
+                        disabled={isPending}
+                        shape="rounded"
+                        fallbackIcon={
+                          <Building className="size-6 text-muted-foreground" />
+                        }
+                      />
                     </div>
                   )}
                 />

@@ -7,7 +7,7 @@ import { useGetProjects } from "@/features/projects/api/use-get-projects";
 import { useWorkspaceId } from "@/features/workspaces/hooks/use-workspace-id";
 import { useWorkspaceContext } from "@/hooks/use-workspace-context";
 import { useGetStudentGroup } from "@/features/college/api/use-get-student-group";
-import { CreateTaskForm } from "./create-task-form";
+import { TaskForm } from "./task-form";
 
 interface CreateTaskFormWrapperProps {
   onCancel: () => void;
@@ -85,7 +85,8 @@ export const CreateTaskFormWrapper = ({
   }
 
   return (
-    <CreateTaskForm
+    <TaskForm
+      mode="create"
       onCancel={onCancel}
       projectOptions={projectOptions}
       memberOptions={memberOptions}

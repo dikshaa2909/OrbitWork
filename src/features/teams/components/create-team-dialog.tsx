@@ -1,14 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+import { FormDialog } from "@/components/form-dialog";
 import { Button } from "@/components/ui/button";
 import { Loader2 } from "lucide-react";
 import { Input } from "@/components/ui/input";
@@ -74,16 +67,39 @@ export const CreateTeamDialog: React.FC<CreateTeamDialogProps> = ({
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
-        <DialogHeader>
-          <DialogTitle>Create Team</DialogTitle>
-          <DialogDescription>
-            Organize members into functional squads, departments, or project teams.
-          </DialogDescription>
-        </DialogHeader>
-
-        <div className="space-y-4 py-2">
+    <FormDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      title="Create Team"
+      description="Organize members into functional squads, departments, or project teams."
+      footer={
+        <>
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => onOpenChange(false)}
+            disabled={isPending}
+          >
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            onClick={handleCreate}
+            disabled={!name.trim() || isPending}
+          >
+            {isPending ? (
+              <>
+                <Loader2 className="size-4 mr-2 animate-spin" />
+                Creating...
+              </>
+            ) : (
+              "Create Team"
+            )}
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-4 py-2">
           <div className="space-y-1.5">
             <Label htmlFor="team-name">Team Name *</Label>
             <Input
@@ -147,32 +163,6 @@ export const CreateTeamDialog: React.FC<CreateTeamDialogProps> = ({
             </div>
           )}
         </div>
-
-        <DialogFooter className="gap-2 sm:gap-0">
-          <Button
-            type="button"
-            variant="outline"
-            onClick={() => onOpenChange(false)}
-            disabled={isPending}
-          >
-            Cancel
-          </Button>
-          <Button
-            type="button"
-            onClick={handleCreate}
-            disabled={!name.trim() || isPending}
-          >
-            {isPending ? (
-              <>
-                <Loader2 className="size-4 mr-2 animate-spin" />
-                Creating...
-              </>
-            ) : (
-              "Create Team"
-            )}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+    </FormDialog>
   );
 };

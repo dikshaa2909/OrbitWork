@@ -1,6 +1,8 @@
 import { useQuery } from "@tanstack/react-query";
+import { parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { client } from "@/lib/rpc";
-import { GuideSubmissionItem } from "../types";
+import type { GuideSubmissionItem } from "../types";
 
 interface UseGetGuideSubmissionsProps {
   workspaceId?: string;
@@ -11,41 +13,34 @@ export const useGetGuideSubmissions = ({
   workspaceId,
   batchId,
 }: UseGetGuideSubmissionsProps) => {
-  const query = useQuery({
-    queryKey: ["guide-submissions", workspaceId || null, batchId || null],
+  return useQuery({
+    enabled: Boolean(workspaceId || batchId),
+    queryKey: queryKeys.college.guideSubmissions(workspaceId, batchId),
     queryFn: async (): Promise<GuideSubmissionItem[]> => {
       if (workspaceId) {
-        const response = await client.api.college.workspaces[":workspaceId"]["guide-submissions"].$get({
+        const res = await client.api.college.workspaces[":workspaceId"]["guide-submissions"].$get({
           param: { workspaceId },
           query: { batchId: batchId || undefined },
         });
-
-        if (!response.ok) {
-          throw new Error("Failed to fetch guide group submissions");
-        }
-
-        const { data } = await response.json();
-        return (data || []) as unknown as GuideSubmissionItem[];
+        const { data } = await parseApiResponse<{ data: GuideSubmissionItem[] }>(
+          res,
+          "Failed to fetch guide group submissions"
+        );
+        return data || [];
       }
 
       if (batchId) {
-        const response = await client.api.college["batches"][":batchId"]["guide-submissions"].$get({
+        const res = await client.api.college.batches[":batchId"]["guide-submissions"].$get({
           param: { batchId },
         });
-
-        if (!response.ok) {
-          throw new Error("Failed to fetch guide group submissions");
-        }
-
-        const { data } = await response.json();
-        return (data || []) as unknown as GuideSubmissionItem[];
+        const { data } = await parseApiResponse<{ data: GuideSubmissionItem[] }>(
+          res,
+          "Failed to fetch guide group submissions"
+        );
+        return data || [];
       }
 
       return [];
     },
-    enabled: Boolean(workspaceId || batchId),
   });
-
-  return query;
 };
-

@@ -1,6 +1,8 @@
+import { escapeCsvCell } from "@/lib/sanitize";
+
 /**
  * College Academic Capstone Utilities
- * Centralized group progress, status metrics, and countdown calculations.
+ * Centralized group progress, status metrics, countdown calculations, and CSV export.
  */
 
 export interface GroupProgressResult {
@@ -198,4 +200,80 @@ export function resolveMilestoneStatus(
     label: "Upcoming",
     variant: "secondary",
   };
+}
+
+/**
+ * Fetches `/api/college/batches/:batchId/export-sheet`, formats formula-safe CSV
+ * via `escapeCsvCell()`, and downloads the consolidated batch marksheet.
+ */
+export async function downloadCsvMarksheet(batchId: string): Promise<void> {
+  const res = await fetch(`/api/college/batches/${batchId}/export-sheet`);
+  if (!res.ok) {
+    throw new Error("Failed to export grade sheet");
+  }
+  const json = await res.json();
+  const data = json?.data;
+  if (!data || !Array.isArray(data.rows)) {
+    throw new Error("Invalid export sheet payload");
+  }
+
+  const {
+    batchName = "Batch",
+    department = "Dept",
+    academicYear = "Year",
+    milestoneHeaders = [],
+    rows = [],
+  } = data as {
+    batchName?: string;
+    department?: string;
+    academicYear?: string;
+    milestoneHeaders?: string[];
+    rows: Array<{
+      teamCode?: string;
+      title?: string;
+      memberCount?: number;
+      guideCount?: number;
+      milestones?: Record<string, number>;
+      totalMarks?: number;
+    }>;
+  };
+
+  const headers = [
+    "Team Code",
+    "Project Title",
+    "Members",
+    "Guides",
+    ...milestoneHeaders,
+    "Total Marks",
+  ];
+  const csvRows = [
+    headers.map(escapeCsvCell).join(","),
+    ...rows.map((r) => {
+      const milestoneVals = milestoneHeaders.map((h) => r.milestones?.[h] ?? 0);
+      return [
+        r.teamCode || "",
+        r.title || "",
+        r.memberCount ?? 0,
+        r.guideCount ?? 0,
+        ...milestoneVals,
+        r.totalMarks ?? 0,
+      ]
+        .map(escapeCsvCell)
+        .join(",");
+    }),
+  ];
+
+  const blob = new Blob([csvRows.join("\n")], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  const safeName = `${batchName}_${department}_${academicYear}_Marksheet.csv`.replace(
+    /[^A-Za-z0-9._-]+/g,
+    "_"
+  );
+  link.setAttribute("download", safeName);
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
 }

@@ -1,4 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
+import { parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { client } from "@/lib/rpc";
 
 interface UseGetActivityProps {
@@ -6,22 +8,17 @@ interface UseGetActivityProps {
 }
 
 export const useGetActivity = ({ taskId }: UseGetActivityProps) => {
-  const query = useQuery({
-    queryKey: ["activity", taskId],
+  return useQuery({
+    enabled: Boolean(taskId),
+    queryKey: queryKeys.tasks.activity(taskId),
     queryFn: async () => {
-      const response = await client.api.tasks[":taskId"]["activity"].$get({
+      const response = await client.api.tasks[":taskId"].activity.$get({
         param: { taskId },
       });
-
-      if (!response.ok) {
-        throw new Error("Failed to fetch activity log");
-      }
-
-      const { data } = await response.json();
+      const { data } = await parseApiResponse<
+        Extract<Awaited<ReturnType<Awaited<ReturnType<(typeof client.api.tasks)[":taskId"]["activity"]["$get"]>>["json"]>>, { data: unknown }>
+      >(response, "Failed to fetch activity log");
       return data;
     },
-    enabled: !!taskId,
   });
-
-  return query;
 };

@@ -3,17 +3,28 @@
 import React, { useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
+import dynamic from "next/dynamic";
 import { useWorkspaceId } from "@/features/workspaces/hooks/use-workspace-id";
 import { useWorkspaceContext } from "@/hooks/use-workspace-context";
-import { BatchesView } from "@/features/college/components/batches-view";
 import { DashboardSkeleton } from "@/features/workspaces/components/dashboard-skeleton";
+
+const BatchesView = dynamic(
+  () => import("@/features/college/components/batches-view").then((m) => m.BatchesView),
+  { ssr: false, loading: () => <DashboardSkeleton /> }
+);
 
 export const CollegeClient = () => {
   const workspaceId = useWorkspaceId();
   const router = useRouter();
-  const { isStudent, isTeamLead, isHod, isGuide, isReady } = useWorkspaceContext({ workspaceId });
+  const {
+    isStudent,
+    isOfficialLead,
+    isHod,
+    isFacultyGuide,
+    isReady,
+  } = useWorkspaceContext({ workspaceId });
 
-  const isAnyStudent = (isStudent || isTeamLead) && !isHod && !isGuide;
+  const isAnyStudent = (isStudent || isOfficialLead) && !isHod && !isFacultyGuide;
 
   useEffect(() => {
     if (isReady && isAnyStudent) {

@@ -586,23 +586,3 @@ export const requirePermission = (
 
     await next();
   });
-
-export function wsFromQuery(c: { req: { valid: (t: "query") => Record<string, string> } }): string | undefined {
-  try {
-    return (c.req.valid("query") as Record<string, string>)?.workspaceId;
-  } catch {
-    return undefined;
-  }
-}
-
-export function wsFromParam(c: { req: { param: () => Record<string, string> } }): string | undefined {
-  return c.req.param()?.workspaceId;
-}
-
-export function wsFromJson(c: { req: { valid: (t: "json") => Record<string, string> } }): string | undefined {
-  try {
-    return (c.req.valid("json") as Record<string, string>)?.workspaceId;
-  } catch {
-    return undefined;
-  }
-}

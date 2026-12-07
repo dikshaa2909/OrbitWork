@@ -62,12 +62,20 @@ export interface PermissionGrant {
   created_at: string;
 }
 
+export type NotificationType =
+  | "access_request_new"
+  | "access_request_approved"
+  | "access_request_denied"
+  | "grant_expiring"
+  | "invite_joined"
+  | "role_changed";
+
 export interface Notification {
   id: string;
   $id?: string;
   workspaceId: string;
   userId: string;
-  type: string;
+  type: NotificationType | string;
   title: string;
   body?: string | null;
   entityType?: string | null;

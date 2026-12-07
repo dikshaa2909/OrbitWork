@@ -2,11 +2,11 @@ import { Hono } from "hono";
 import { deleteCookie, setCookie } from "hono/cookie";
 import { zValidator } from "@hono/zod-validator";
 
-import { createAdminClient, getSupabaseClient, getSupabaseAdminClient, ID } from "@/lib/supabase";
+import { createAdminClient, getSupabaseClient, ID } from "@/lib/supabase";
 import { sessionMiddleware } from "@/lib/session-middleware";
 
 import { AUTH_COOKIE } from "../constants";
-import { loginSchema, registerSchema, resetPasswordSchema, updatePasswordSchema } from "../schemas";
+import { loginSchema, registerSchema, resetPasswordSchema } from "../schemas";
 
 const app = new Hono()
   .get(
@@ -121,31 +121,6 @@ const app = new Hono()
         return c.json({ success: true, message: "Password reset link sent to your email" });
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : "Failed to request password reset";
-        return c.json({ error: message }, 500);
-      }
-    }
-  )
-  .post(
-    "/update-password",
-    sessionMiddleware,
-    zValidator("json", updatePasswordSchema),
-    async (c) => {
-      const { password } = c.req.valid("json");
-      const user = c.get("user");
-
-      try {
-        const adminClient = getSupabaseAdminClient();
-        const { error } = await adminClient.auth.admin.updateUserById(user.$id || user.id, {
-          password,
-        });
-
-        if (error) {
-          return c.json({ error: error.message }, 400);
-        }
-
-        return c.json({ success: true, message: "Password updated successfully" });
-      } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : "Failed to update password";
         return c.json({ error: message }, 500);
       }
     }

@@ -1,6 +1,8 @@
 import { useQuery } from "@tanstack/react-query";
+import { parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { client } from "@/lib/rpc";
-import { Submission, Rubric, RubricCriteria } from "../types";
+import type { Rubric, RubricCriteria, Submission } from "../types";
 
 export interface SubmissionRubricsResponse {
   submission: Submission;
@@ -19,25 +21,19 @@ interface UseGetSubmissionRubricsProps {
 export const useGetSubmissionRubrics = ({
   submissionId,
 }: UseGetSubmissionRubricsProps = {}) => {
-  const query = useQuery({
-    enabled: !!submissionId,
-    queryKey: ["college-submission-rubrics", submissionId],
+  return useQuery({
+    enabled: Boolean(submissionId),
+    queryKey: queryKeys.college.submissionRubrics(submissionId || ""),
     queryFn: async () => {
       if (!submissionId) return null;
-
-      const response = await client.api.college.submissions[":submissionId"].rubrics.$get({
+      const res = await client.api.college.submissions[":submissionId"].rubrics.$get({
         param: { submissionId },
       });
-
-      if (!response.ok) {
-        throw new Error("Failed to fetch submission rubrics");
-      }
-
-      const { data } = await response.json();
-      return data as SubmissionRubricsResponse;
+      const { data } = await parseApiResponse<{ data: SubmissionRubricsResponse }>(
+        res,
+        "Failed to fetch submission rubrics"
+      );
+      return data;
     },
   });
-
-  return query;
 };
-

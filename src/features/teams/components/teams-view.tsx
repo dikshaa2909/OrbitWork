@@ -16,12 +16,20 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { MemberAvatar } from "@/features/members/components/member-avatar";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useConfirm } from "@/hooks/use-confirm";
+import { useWorkspaceContext } from "@/hooks/use-workspace-context";
 
 interface TeamsViewProps {
   workspaceId: string;
 }
 
 export const TeamsView: React.FC<TeamsViewProps> = ({ workspaceId }) => {
+  const { isReady, can } = useWorkspaceContext({ workspaceId });
+  const canManageTeams =
+    isReady &&
+    (can("teams:manage") ||
+      can("workspace:settings.edit") ||
+      can("members:roles.assign"));
+
   const { data: teams = [], isLoading: isTeamsLoading } = useGetTeams({ workspaceId });
   const { data: hierarchyData, isLoading: isHierarchyLoading } = useGetHierarchy({ workspaceId });
   const { mutate: deleteTeam, isPending: isDeleting } = useDeleteTeam();
@@ -85,14 +93,16 @@ export const TeamsView: React.FC<TeamsViewProps> = ({ workspaceId }) => {
             </TabsList>
           </Tabs>
 
-          <Button
-            onClick={() => setCreateDialogOpen(true)}
-            size="sm"
-            className="gap-1.5 text-xs font-semibold"
-          >
-            <Plus className="size-4" />
-            Create Team
-          </Button>
+          {canManageTeams && (
+            <Button
+              onClick={() => setCreateDialogOpen(true)}
+              size="sm"
+              className="gap-1.5 text-xs font-semibold"
+            >
+              <Plus className="size-4" />
+              Create Team
+            </Button>
+          )}
         </div>
       </div>
 
@@ -128,14 +138,16 @@ export const TeamsView: React.FC<TeamsViewProps> = ({ workspaceId }) => {
               <p className="text-xs text-muted-foreground max-w-sm text-center">
                 Create teams to group workspace members into squads, departments, or project clusters.
               </p>
-              <Button
-                onClick={() => setCreateDialogOpen(true)}
-                size="sm"
-                className="gap-1.5 text-xs font-semibold"
-              >
-                <Plus className="size-4" />
-                Create First Team
-              </Button>
+              {canManageTeams && (
+                <Button
+                  onClick={() => setCreateDialogOpen(true)}
+                  size="sm"
+                  className="gap-1.5 text-xs font-semibold"
+                >
+                  <Plus className="size-4" />
+                  Create First Team
+                </Button>
+              )}
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -159,15 +171,17 @@ export const TeamsView: React.FC<TeamsViewProps> = ({ workspaceId }) => {
                           )}
                         </div>
 
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          onClick={() => handleDelete(teamId)}
-                          disabled={isDeleting}
-                          className="h-8 w-8 p-0 text-muted-foreground hover:text-destructive"
-                        >
-                          <Trash2 className="size-4" />
-                        </Button>
+                        {canManageTeams && (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => handleDelete(teamId)}
+                            disabled={isDeleting}
+                            className="h-8 w-8 p-0 text-muted-foreground hover:text-destructive"
+                          >
+                            <Trash2 className="size-4" />
+                          </Button>
+                        )}
                       </div>
 
                       {/* Lead Member */}
@@ -202,15 +216,17 @@ export const TeamsView: React.FC<TeamsViewProps> = ({ workspaceId }) => {
                         {team.memberCount || 0} Member{team.memberCount !== 1 ? "s" : ""}
                       </Badge>
 
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() => setSelectedTeamForMembers(team)}
-                        className="text-xs gap-1.5 h-8 font-medium"
-                      >
-                        <Users className="size-3.5" />
-                        Manage Roster
-                      </Button>
+                      {canManageTeams && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => setSelectedTeamForMembers(team)}
+                          className="text-xs gap-1.5 h-8 font-medium"
+                        >
+                          <Users className="size-3.5" />
+                          Manage Roster
+                        </Button>
+                      )}
                     </div>
                   </div>
                 );

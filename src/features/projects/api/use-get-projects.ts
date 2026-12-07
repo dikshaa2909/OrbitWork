@@ -1,32 +1,28 @@
 import { useQuery } from "@tanstack/react-query";
-
+import { parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { client } from "@/lib/rpc";
 
 interface UseGetProjectsProps {
   workspaceId: string;
   enabled?: boolean;
-};
+}
 
 export const useGetProjects = ({
   workspaceId,
   enabled = true,
 }: UseGetProjectsProps) => {
-  const query = useQuery({
+  return useQuery({
     enabled: Boolean(workspaceId) && enabled,
-    queryKey: ["projects", workspaceId],
+    queryKey: queryKeys.projects.list(workspaceId),
     queryFn: async () => {
       const response = await client.api.projects.$get({
         query: { workspaceId },
       });
-
-      if (!response.ok) {
-        throw new Error("Failed to fetch projects");
-      }
-
-      const { data } = await response.json();
+      const { data } = await parseApiResponse<
+        Extract<Awaited<ReturnType<Awaited<ReturnType<typeof client.api.projects.$get>>["json"]>>, { data: unknown }>
+      >(response, "Failed to fetch projects");
       return data;
     },
   });
-
-  return query;
 };

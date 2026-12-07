@@ -1,40 +1,26 @@
-import { toast } from "sonner";
 import { InferRequestType, InferResponseType } from "hono";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
-
+import { createApiMutation, parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { client } from "@/lib/rpc";
 
-type ResponseType = InferResponseType<typeof client.api.projects[":projectId"]["$patch"], 200>;
-type RequestType = InferRequestType<typeof client.api.projects[":projectId"]["$patch"]>;
+type ResponseType = InferResponseType<
+  (typeof client.api.projects)[":projectId"]["$patch"],
+  200
+>;
+type RequestType = InferRequestType<
+  (typeof client.api.projects)[":projectId"]["$patch"]
+>;
 
-export const useUpdateProject = () => {
-  const queryClient = useQueryClient();
-
-  const mutation = useMutation<
-    ResponseType,
-    Error,
-    RequestType
-  >({
-    mutationFn: async ({ form, param }) => {
-      const response = await client.api.projects[":projectId"]["$patch"]({ form, param });
-
-      if (!response.ok) {
-        const errorData = (await response.json().catch(() => null)) as { error?: string } | null;
-        throw new Error(errorData?.error || "Failed to update project");
-      }
-
-      return await response.json();
-    },
-    onSuccess: ({ data }) => {
-      toast.success("Project updated");
-
-      queryClient.invalidateQueries({ queryKey: ["projects"] });
-      queryClient.invalidateQueries({ queryKey: ["project", data.$id] });
-    },
-    onError: (error) => {
-      toast.error(error.message || "Failed to update project");
-    }
-  });
-
-  return mutation;
-};
+export const useUpdateProject = createApiMutation<ResponseType, RequestType>({
+  mutationFn: async ({ form, param }) => {
+    const response = await client.api.projects[":projectId"].$patch({ form, param });
+    return parseApiResponse<ResponseType>(response, "Failed to update project");
+  },
+  successMessage: "Project updated",
+  errorMessage: "Failed to update project",
+  invalidateKeys: ({ data }) => [
+    queryKeys.projects.all(),
+    queryKeys.projects.detail(data.$id),
+    queryKeys.projects.analytics(data.$id),
+  ],
+});

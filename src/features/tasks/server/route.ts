@@ -16,7 +16,6 @@ import {
   ACADEMIC_TEAMS_ID,
   COMMENTS_ID,
   DATABASE_ID,
-  LABELS_ID,
   MEMBERS_ID,
   PROJECTS_ID,
   SPRINTS_ID,
@@ -28,7 +27,6 @@ import {
 
 import {
   Comment,
-  Label,
   Task,
   TaskActivity,
   TaskLink,
@@ -38,7 +36,6 @@ import {
 } from "../types";
 import {
   createCommentSchema,
-  createLabelSchema,
   createTaskLinkSchema,
   createTaskSchema,
   updateTaskSchema,
@@ -931,51 +928,6 @@ const app = new Hono()
     await databases.deleteDocument(DATABASE_ID, TASK_LINKS_ID, linkId);
 
     return c.json({ data: { $id: linkId, id: linkId } });
-  })
-  // Labels endpoints
-  .get(
-    "/workspace-labels",
-    zValidator("query", z.object({ workspaceId: z.string() })),
-    withWorkspaceAuth(),
-    async (c) => {
-      const databases = c.get("databases");
-      const { workspaceId } = c.req.valid("query");
-
-      const labels = await databases.listDocuments<Label>(
-        DATABASE_ID,
-        LABELS_ID,
-        [Query.equal("workspaceId", workspaceId)]
-      );
-
-      return c.json({ data: labels });
-    }
-  )
-  .post(
-    "/workspace-labels",
-    zValidator("json", createLabelSchema),
-    withWorkspaceAuth(),
-    async (c) => {
-      const databases = c.get("databases");
-      const profile = c.get("permissionProfile");
-      const { workspaceId, name, color } = c.req.valid("json");
-
-      if (!can(profile, "tasks:edit.any", { resource: { reporterId: "__workspace__" } })) {
-        return deny(c, "tasks:edit.any");
-      }
-
-      const label = await databases.createDocument<Label>(
-        DATABASE_ID,
-        LABELS_ID,
-        ID.unique(),
-        {
-          workspaceId,
-          name,
-          color,
-        }
-      );
-
-      return c.json({ data: label });
-    }
-  );
+  });
 
 export default app;

@@ -1,4 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
+import { parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { client } from "@/lib/rpc";
 import { Message } from "../types";
 
@@ -11,27 +13,21 @@ export const useGetMessages = ({
   channelId,
   parentMessageId,
 }: UseGetMessagesProps) => {
-  const query = useQuery({
-    enabled: !!channelId,
-    queryKey: ["chat-messages", channelId, parentMessageId || "root"],
+  return useQuery({
+    enabled: Boolean(channelId),
+    queryKey: queryKeys.chat.messages(channelId || "", parentMessageId),
     queryFn: async () => {
       if (!channelId) return [];
-
       const response = await client.api.chat.channels[":channelId"].messages.$get({
         param: { channelId },
         query: parentMessageId ? { parentMessageId } : {},
       });
-
-      if (!response.ok) {
-        throw new Error("Failed to fetch messages");
-      }
-
-      const { data } = await response.json();
-      return data as Message[];
+      const { data } = await parseApiResponse<{ data: Message[] }>(
+        response,
+        "Failed to fetch messages"
+      );
+      return data;
     },
-    refetchInterval: 8000, // Backup polling interval
+    refetchInterval: 8000,
   });
-
-  return query;
 };
-

@@ -4,29 +4,13 @@ import { useState } from "react";
 import { MessageSquare, Send } from "lucide-react";
 import { formatDistanceToNow } from "date-fns";
 
-import dynamic from "next/dynamic";
-
 import { Button } from "@/components/ui/button";
 import { MemberAvatar } from "@/features/members/components/member-avatar";
 import { DottedSeparator } from "@/components/dotted-separator";
+import { DynamicRichTextEditor as RichTextEditor } from "@/components/editor/dynamic-rich-text-editor";
 import { RichTextViewer } from "@/components/editor/rich-text-viewer";
 import { useWorkspaceId } from "@/features/workspaces/hooks/use-workspace-id";
 import { useWorkspaceContext } from "@/hooks/use-workspace-context";
-
-const RichTextEditor = dynamic(
-  () =>
-    import("@/components/editor/rich-text-editor").then(
-      (mod) => mod.RichTextEditor
-    ),
-  {
-    ssr: false,
-    loading: () => (
-      <div className="h-28 w-full bg-muted/20 border rounded-md animate-pulse p-4 text-xs text-muted-foreground flex items-center justify-center">
-        Loading editor...
-      </div>
-    ),
-  }
-);
 
 import { usePermissions } from "@/hooks/use-permissions";
 import { useGetComments } from "../api/use-get-comments";

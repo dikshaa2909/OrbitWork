@@ -1,35 +1,26 @@
-import { toast } from "sonner";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { InferResponseType } from "hono";
+import { createApiMutation, parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { client } from "@/lib/rpc";
 
-interface JoinInviteLinkPayload {
-  code: string;
-}
+type JoinResponse = InferResponseType<
+  (typeof client.api)["invite-links"]["join"]["$post"],
+  200
+>;
 
-export const useJoinInviteLink = () => {
-  const queryClient = useQueryClient();
-
-  const mutation = useMutation({
-    mutationFn: async (json: JoinInviteLinkPayload) => {
-      const response = await client.api["invite-links"]["join"].$post({ json });
-
-      if (!response.ok) {
-        const err = (await response.json().catch(() => null)) as { error?: string } | null;
-        throw new Error(err?.error || "Failed to join workspace");
-      }
-
-      return await response.json();
-    },
-    onSuccess: () => {
-      toast.success("Successfully joined workspace!");
-      queryClient.invalidateQueries({ queryKey: ["workspaces"] });
-      queryClient.invalidateQueries({ queryKey: ["members"] });
-      queryClient.invalidateQueries({ queryKey: ["workspace-bootstrap"] });
-    },
-    onError: (err: Error) => {
-      toast.error(err.message || "Failed to join workspace");
-    },
-  });
-
-  return mutation;
-};
+export const useJoinInviteLink = createApiMutation<
+  JoinResponse,
+  { code: string }
+>({
+  mutationFn: async (json) => {
+    const response = await client.api["invite-links"].join.$post({ json });
+    return parseApiResponse<JoinResponse>(response, "Failed to join workspace");
+  },
+  successMessage: "Successfully joined workspace!",
+  errorMessage: "Failed to join workspace",
+  invalidateKeys: [
+    queryKeys.workspaces.all(),
+    queryKeys.members.all(),
+    queryKeys.workspaces.bootstrapAll(),
+  ],
+});

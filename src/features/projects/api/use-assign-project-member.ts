@@ -1,36 +1,32 @@
-import { toast } from "sonner";
 import { InferRequestType, InferResponseType } from "hono";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
-
+import { createApiMutation, parseApiResponse } from "@/lib/api-client";
+import { queryKeys } from "@/lib/query-keys";
 import { client } from "@/lib/rpc";
 
-type ResponseType = InferResponseType<typeof client.api.projects[":projectId"]["members"]["$post"], 200>;
-type RequestType = InferRequestType<typeof client.api.projects[":projectId"]["members"]["$post"]>;
+type ResponseType = InferResponseType<
+  (typeof client.api.projects)[":projectId"]["members"]["$post"],
+  200
+>;
+type RequestType = InferRequestType<
+  (typeof client.api.projects)[":projectId"]["members"]["$post"]
+>;
 
-export const useAssignProjectMember = () => {
-  const queryClient = useQueryClient();
-
-  const mutation = useMutation<ResponseType, Error, RequestType>({
-    mutationFn: async ({ param, json }) => {
-      const response = await client.api.projects[":projectId"]["members"]["$post"]({ param, json });
-
-      if (!response.ok) {
-        const errorData = (await response.json().catch(() => null)) as { error?: string } | null;
-        throw new Error(errorData?.error || "Failed to assign project member override");
-      }
-
-      return await response.json();
-    },
-    onSuccess: (_, { param }) => {
-      toast.success("Project role assigned");
-      queryClient.invalidateQueries({ queryKey: ["project-members", param.projectId] });
-      queryClient.invalidateQueries({ queryKey: ["effective-permissions"] });
-      queryClient.invalidateQueries({ queryKey: ["workspace-bootstrap"] });
-    },
-    onError: (error) => {
-      toast.error(error.message || "Failed to assign project role");
-    },
-  });
-
-  return mutation;
-};
+export const useAssignProjectMember = createApiMutation<ResponseType, RequestType>({
+  mutationFn: async ({ param, json }) => {
+    const response = await client.api.projects[":projectId"].members.$post({
+      param,
+      json,
+    });
+    return parseApiResponse<ResponseType>(
+      response,
+      "Failed to assign project member override"
+    );
+  },
+  successMessage: "Project role assigned",
+  errorMessage: "Failed to assign project role",
+  invalidateKeys: (_, { param }) => [
+    queryKeys.projects.members(param.projectId),
+    queryKeys.members.effectivePermissionsAll(),
+    queryKeys.workspaces.bootstrapAll(),
+  ],
+});
