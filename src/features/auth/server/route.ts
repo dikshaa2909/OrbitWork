@@ -35,7 +35,7 @@ const app = new Hono()
           path: "/",
           httpOnly: true,
           secure: process.env.NODE_ENV === "production",
-          sameSite: "strict",
+          sameSite: "lax",
           maxAge: 60 * 60 * 24 * 30,
         });
 
@@ -70,7 +70,7 @@ const app = new Hono()
           path: "/",
           httpOnly: true,
           secure: process.env.NODE_ENV === "production",
-          sameSite: "strict",
+          sameSite: "lax",
           maxAge: 60 * 60 * 24 * 30,
         });
 
@@ -84,8 +84,13 @@ const app = new Hono()
   .post("/logout", sessionMiddleware, async (c) => {
     const account = c.get("account");
 
-    deleteCookie(c, AUTH_COOKIE);
     await account.deleteSession("current");
+    deleteCookie(c, AUTH_COOKIE, {
+      path: "/",
+      httpOnly: true,
+      secure: process.env.NODE_ENV === "production",
+      sameSite: "lax",
+    });
 
     return c.json({ success: true });
   })
@@ -94,12 +99,19 @@ const app = new Hono()
     zValidator("json", resetPasswordSchema),
     async (c) => {
       const { email } = c.req.valid("json");
-      const origin = c.req.header("origin") || process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000";
+      const rawAppUrl =
+        process.env.NEXT_PUBLIC_APP_URL ||
+        (process.env.NODE_ENV !== "production" ? "http://localhost:3000" : "");
+
+      if (!rawAppUrl) {
+        return c.json({ error: "NEXT_PUBLIC_APP_URL is not configured" }, 500);
+      }
+      const appUrl = rawAppUrl.replace(/\/+$/, "");
 
       try {
         const client = getSupabaseClient();
         const { error } = await client.auth.resetPasswordForEmail(email, {
-          redirectTo: `${origin}/reset-password`,
+          redirectTo: `${appUrl}/reset-password`,
         });
 
         if (error) {

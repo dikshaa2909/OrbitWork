@@ -3,6 +3,7 @@
 import React, { useState } from "react";
 import Link from "next/link";
 import { format } from "date-fns";
+import { safeExternalUrl } from "@/lib/sanitize";
 import {
   ArrowLeft,
   CheckCircle2,
@@ -355,7 +356,7 @@ export const FacultyGroupProgressBoard: React.FC<FacultyGroupProgressBoardProps>
                   )}
                   {t.submission_file_url && (
                     <a
-                      href={t.submission_file_url}
+                      href={safeExternalUrl(t.submission_file_url)}
                       target="_blank"
                       rel="noopener noreferrer"
                       onClick={(e) => e.stopPropagation()}
@@ -477,7 +478,7 @@ export const FacultyGroupProgressBoard: React.FC<FacultyGroupProgressBoardProps>
                     </p>
                     {inspectingTask.submission_file_url && (
                       <Button size="sm" variant="outline" asChild className="text-xs h-7 gap-1 mt-1 font-medium">
-                        <a href={inspectingTask.submission_file_url} target="_blank" rel="noopener noreferrer">
+                        <a href={safeExternalUrl(inspectingTask.submission_file_url)} target="_blank" rel="noopener noreferrer">
                           <ExternalLink className="size-3" />
                           Open Submission Proof / Link
                         </a>

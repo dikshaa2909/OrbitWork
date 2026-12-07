@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { httpUrlSchema } from "@/lib/sanitize";
 
 export interface Batch {
   id: string;
@@ -295,7 +296,7 @@ export const createMilestoneSchema = z.object({
 export const createSubmissionSchema = z.object({
   teamId: z.string().trim().min(1, "Team ID is required"),
   notes: z.string().optional(),
-  fileUrl: z.string().trim().min(1, "File / Link URL is required"),
+  fileUrl: httpUrlSchema,
 });
 
 export const gradeSubmissionSchema = z.object({
@@ -319,11 +320,11 @@ export const verifyTaskSchema = z.object({
 export const submitTaskReviewSchema = z.object({
   notes: z.string().optional(),
   submissionNotes: z.string().optional(),
-  fileUrl: z.string().optional(),
-  submissionFileUrl: z.string().optional(),
+  fileUrl: z.union([httpUrlSchema, z.literal("")]).optional(),
+  submissionFileUrl: z.union([httpUrlSchema, z.literal("")]).optional(),
 });
 
 export const submitTaskWorkSchema = z.object({
   submissionNotes: z.string().trim().min(1, "Submission notes are required"),
-  submissionFileUrl: z.string().trim().optional(),
+  submissionFileUrl: z.union([httpUrlSchema, z.literal("")]).optional(),
 });

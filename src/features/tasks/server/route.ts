@@ -5,10 +5,11 @@ import { zValidator } from "@hono/zod-validator";
 import { Member } from "@/features/members/types";
 import { Project } from "@/features/projects/types";
 
-import { createAdminClient, getAdminDatabases, ID, Query } from "@/lib/supabase";
-import { verifyWorkspaceMemberId, withWorkspaceAuth } from "@/lib/auth-middleware";
-import { Context } from "hono";
+import { getAdminDatabases, ID, Query } from "@/lib/supabase";
+import { deny, verifyWorkspaceMemberId, withWorkspaceAuth } from "@/lib/auth-middleware";
 import { can } from "@/lib/permissions/engine";
+import { hydrateWorkspaceMembers } from "@/lib/permissions/server";
+import { sanitizeHtml } from "@/lib/sanitize";
 import { enforceCollegeTaskGate } from "./college-gate";
 import {
   ACADEMIC_TEAM_MEMBERS_ID,
@@ -18,6 +19,7 @@ import {
   LABELS_ID,
   MEMBERS_ID,
   PROJECTS_ID,
+  SPRINTS_ID,
   TASK_ACTIVITY_ID,
   TASK_LINKS_ID,
   TASKS_ID,
@@ -41,9 +43,6 @@ import {
   createTaskSchema,
   updateTaskSchema,
 } from "../schemas";
-
-const deny = (c: Context, key: string) =>
-  c.json({ error: `Forbidden: '${key}' permission required`, requiredPermission: key, canRequest: true }, 403);
 
 const app = new Hono()
   .delete("/:taskId", withWorkspaceAuth({ resource: "task" }), async (c) => {
@@ -84,7 +83,6 @@ const app = new Hono()
     ),
     withWorkspaceAuth(),
     async (c) => {
-      const { users } = await createAdminClient();
       const databases = c.get("databases");
       const profile = c.get("permissionProfile");
 
@@ -165,26 +163,7 @@ const app = new Hono()
           : { total: 0, documents: [] as Member[] },
       ]);
 
-      const userCache = new Map<string, { name: string; email: string }>();
-      const assignees = await Promise.all(
-        members.documents.map(async (member) => {
-          if (member.name && member.email) {
-            return member;
-          }
-          if (userCache.has(member.userId)) {
-            const cached = userCache.get(member.userId)!;
-            return { ...member, name: cached.name, email: cached.email };
-          }
-          try {
-            const u = await users.get(member.userId);
-            const info = { name: u.name || u.email || "Member", email: u.email || "" };
-            userCache.set(member.userId, info);
-            return { ...member, ...info };
-          } catch {
-            return { ...member, name: member.name || "Member", email: member.email || "" };
-          }
-        })
-      );
+      const assignees = await hydrateWorkspaceMembers(members.documents);
 
       const populatedTasks = tasks.documents.map((task) => {
         const project = projects.documents.find(
@@ -245,6 +224,24 @@ const app = new Hono()
         return c.json({ error: "Project does not belong to this workspace" }, 400);
       }
 
+      if (parentId) {
+        const parentTask = await databases
+          .getDocument<Task>(DATABASE_ID, TASKS_ID, parentId)
+          .catch(() => null);
+        if (!parentTask || parentTask.workspaceId !== workspaceId) {
+          return c.json({ error: "Parent task does not belong to this workspace" }, 400);
+        }
+      }
+
+      if (sprintId) {
+        const sprintDoc = await databases
+          .getDocument<{ workspaceId: string }>(DATABASE_ID, SPRINTS_ID, sprintId)
+          .catch(() => null);
+        if (!sprintDoc || sprintDoc.workspaceId !== workspaceId) {
+          return c.json({ error: "Sprint does not belong to this workspace" }, 400);
+        }
+      }
+
       // Verify assigneeId is a valid public.members.id (TEXT) in this workspace (never raw auth.users UUID)
       let resolvedAssigneeId = assigneeId;
       if (assigneeId && assigneeId !== "UNASSIGNED") {
@@ -296,19 +293,20 @@ const app = new Hono()
         finalDueDate = fallbackDueDate;
       }
 
+      const sanitizedDescription = description ? sanitizeHtml(description) : null;
+
       const task = await databases.createDocument<Task>(
         DATABASE_ID,
         TASKS_ID,
         ID.unique(),
         {
           name,
-          status: gateDecision.status,
           workspaceId,
           projectId,
           dueDate: finalDueDate,
           assigneeId: resolvedAssigneeId,
           position: newPosition,
-          description: description || null,
+          description: sanitizedDescription,
           type: type || TaskType.TASK,
           priority: priority || TaskPriority.MEDIUM,
           parentId: parentId || null,
@@ -316,14 +314,7 @@ const app = new Hono()
           storyPoints: storyPoints || null,
           estimatedHours: estimatedHours || null,
           sprintId: sprintId || null,
-          ...(gateDecision.verified_by !== undefined
-            ? { verified_by: gateDecision.verified_by, verified_at: gateDecision.verified_at }
-            : {}),
-          ...(gateDecision.status === TaskStatus.DONE && workspace.type === "COLLEGE"
-            ? { verification_status: "APPROVED" }
-            : gateDecision.status === TaskStatus.IN_REVIEW && workspace.type === "COLLEGE"
-            ? { verification_status: "PENDING_GUIDE_REVIEW" }
-            : {}),
+          ...gateDecision.gateFields,
         }
       );
 
@@ -384,18 +375,11 @@ const app = new Hono()
           projectId: targetProjectId,
           requestedStatus: updates.status,
         });
-        payload.status = gate.status;
-        if (gate.verified_by !== undefined) payload.verified_by = gate.verified_by;
-        if (gate.verified_at !== undefined) payload.verified_at = gate.verified_at;
-        if (workspace.type === "COLLEGE") {
-          if (gate.status === TaskStatus.DONE) {
-            payload.verification_status = "APPROVED";
-          } else if (gate.status === TaskStatus.IN_REVIEW) {
-            payload.verification_status = "PENDING_GUIDE_REVIEW";
-          }
-        }
+        Object.assign(payload, gate.gateFields);
       }
-      if (updates.description !== undefined) payload.description = updates.description;
+      if (updates.description !== undefined) {
+        payload.description = updates.description ? sanitizeHtml(updates.description) : updates.description;
+      }
       if (updates.projectId !== undefined) {
         const targetProject = await databases
           .getDocument<Project>(DATABASE_ID, PROJECTS_ID, updates.projectId)
@@ -431,11 +415,34 @@ const app = new Hono()
       }
       if (updates.type !== undefined) payload.type = updates.type;
       if (updates.priority !== undefined) payload.priority = updates.priority;
-      if (updates.parentId !== undefined) payload.parentId = updates.parentId;
+      if (updates.parentId !== undefined) {
+        if (updates.parentId) {
+          if (updates.parentId === taskId) {
+            return c.json({ error: "Task cannot be its own parent" }, 400);
+          }
+          const parentTask = await databases
+            .getDocument<Task>(DATABASE_ID, TASKS_ID, updates.parentId)
+            .catch(() => null);
+          if (!parentTask || parentTask.workspaceId !== existingTask.workspaceId) {
+            return c.json({ error: "Parent task does not belong to this workspace" }, 400);
+          }
+        }
+        payload.parentId = updates.parentId;
+      }
       // Do not trust client-supplied reporterId to alter task ownership
       if (updates.storyPoints !== undefined) payload.storyPoints = updates.storyPoints;
       if (updates.estimatedHours !== undefined) payload.estimatedHours = updates.estimatedHours;
-      if (updates.sprintId !== undefined) payload.sprintId = updates.sprintId;
+      if (updates.sprintId !== undefined) {
+        if (updates.sprintId) {
+          const sprintDoc = await databases
+            .getDocument<{ workspaceId: string }>(DATABASE_ID, SPRINTS_ID, updates.sprintId)
+            .catch(() => null);
+          if (!sprintDoc || sprintDoc.workspaceId !== existingTask.workspaceId) {
+            return c.json({ error: "Sprint does not belong to this workspace" }, 400);
+          }
+        }
+        payload.sprintId = updates.sprintId;
+      }
 
       const task = await databases.updateDocument<Task>(
         DATABASE_ID,
@@ -472,7 +479,6 @@ const app = new Hono()
     const databases = c.get("databases");
     const profile = c.get("permissionProfile");
     const task = c.get("resolvedResource") as Task;
-    const { users } = await createAdminClient();
 
     if (
       !can(profile, "tasks:view.all", {
@@ -500,12 +506,8 @@ const app = new Hono()
 
     let assignee: Member & { name: string; email: string };
     if (member) {
-      const u = await users.get(member.userId).catch(() => null);
-      assignee = {
-        ...member,
-        name: u?.name || u?.email || "Member",
-        email: u?.email || "",
-      };
+      const [hydrated] = await hydrateWorkspaceMembers([member]);
+      assignee = hydrated;
     } else {
       assignee = {
         $id: task.assigneeId || "",
@@ -625,22 +627,11 @@ const app = new Hono()
             requestedStatus: task.status,
           });
 
-          const extraFields: Record<string, unknown> = {};
-          if (gate.verified_by !== undefined) extraFields.verified_by = gate.verified_by;
-          if (gate.verified_at !== undefined) extraFields.verified_at = gate.verified_at;
-          if (workspace.type === "COLLEGE") {
-            if (gate.status === TaskStatus.DONE) {
-              extraFields.verification_status = "APPROVED";
-            } else if (gate.status === TaskStatus.IN_REVIEW) {
-              extraFields.verification_status = "PENDING_GUIDE_REVIEW";
-            }
-          }
-
           return databases.updateDocument<Task>(
             DATABASE_ID,
             TASKS_ID,
             taskId,
-            { status: gate.status, position: task.position, ...extraFields }
+            { position: task.position, ...gate.gateFields }
           );
         })
       );
@@ -651,8 +642,18 @@ const app = new Hono()
   // Comments endpoints
   .get("/:taskId/comments", withWorkspaceAuth({ resource: "task" }), async (c) => {
     const databases = c.get("databases");
-    const { users } = await createAdminClient();
+    const profile = c.get("permissionProfile");
+    const task = c.get("resolvedResource") as Task;
     const { taskId } = c.req.param();
+
+    if (
+      !can(profile, "tasks:view.all", {
+        projectId: task.projectId,
+        resource: { assigneeId: task.assigneeId, reporterId: task.reporterId },
+      })
+    ) {
+      return deny(c, "tasks:view.all");
+    }
 
     const comments = await databases.listDocuments<Comment>(
       DATABASE_ID,
@@ -660,43 +661,19 @@ const app = new Hono()
       [Query.equal("taskId", taskId), Query.orderAsc("created_at")]
     );
 
-    const authorIds = comments.documents.map((c) => c.authorId);
+    const authorIds = Array.from(new Set(comments.documents.map((c) => c.authorId).filter(Boolean)));
     const members = await databases.listDocuments<Member>(
       DATABASE_ID,
       MEMBERS_ID,
       authorIds.length > 0 ? [Query.contains("id", authorIds)] : []
     );
 
-    const commentUserCache = new Map<string, { name: string; email: string }>();
-    const populatedComments = await Promise.all(
-      comments.documents.map(async (comment) => {
-        const authorMember = members.documents.find(
-          (m) => m.$id === comment.authorId || m.id === comment.authorId
-        );
-        let authorData = authorMember;
-        if (authorMember) {
-          if (authorMember.name && authorMember.email) {
-            authorData = authorMember;
-          } else if (commentUserCache.has(authorMember.userId)) {
-            const cached = commentUserCache.get(authorMember.userId)!;
-            authorData = { ...authorMember, name: cached.name, email: cached.email };
-          } else {
-            try {
-              const u = await users.get(authorMember.userId);
-              const info = { name: u.name || u.email || "Member", email: u.email || "" };
-              commentUserCache.set(authorMember.userId, info);
-              authorData = { ...authorMember, ...info };
-            } catch {
-              authorData = authorMember;
-            }
-          }
-        }
-        return {
-          ...comment,
-          author: authorData,
-        };
-      })
-    );
+    const hydratedMembers = await hydrateWorkspaceMembers(members.documents);
+    const memberById = new Map(hydratedMembers.map((m) => [m.$id || m.id, m]));
+    const populatedComments = comments.documents.map((comment) => ({
+      ...comment,
+      author: memberById.get(comment.authorId),
+    }));
 
     return c.json({ data: { documents: populatedComments, total: populatedComments.length } });
   })
@@ -757,6 +734,8 @@ const app = new Hono()
         return deny(c, "comments:create");
       }
 
+      const sanitizedContent = sanitizeHtml(content);
+
       const comment = await databases.createDocument<Comment>(
         DATABASE_ID,
         COMMENTS_ID,
@@ -764,7 +743,7 @@ const app = new Hono()
         {
           taskId,
           authorId: profile.id,
-          content,
+          content: sanitizedContent,
         }
       );
 
@@ -780,7 +759,7 @@ const app = new Hono()
             action: "COMMENT_ADDED",
             field: "comment",
             oldValue: null,
-            newValue: content.slice(0, 50),
+            newValue: sanitizedContent.slice(0, 50),
           }
         );
       } catch {
@@ -820,8 +799,18 @@ const app = new Hono()
   // Activity log endpoint
   .get("/:taskId/activity", withWorkspaceAuth({ resource: "task" }), async (c) => {
     const databases = c.get("databases");
-    const { users } = await createAdminClient();
+    const profile = c.get("permissionProfile");
+    const task = c.get("resolvedResource") as Task;
     const { taskId } = c.req.param();
+
+    if (
+      !can(profile, "tasks:view.all", {
+        projectId: task.projectId,
+        resource: { assigneeId: task.assigneeId, reporterId: task.reporterId },
+      })
+    ) {
+      return deny(c, "tasks:view.all");
+    }
 
     const activity = await databases.listDocuments<TaskActivity>(
       DATABASE_ID,
@@ -829,50 +818,37 @@ const app = new Hono()
       [Query.equal("taskId", taskId), Query.orderDesc("created_at")]
     );
 
-    const memberIds = activity.documents.map((a) => a.memberId);
+    const memberIds = Array.from(new Set(activity.documents.map((a) => a.memberId).filter(Boolean)));
     const members = await databases.listDocuments<Member>(
       DATABASE_ID,
       MEMBERS_ID,
       memberIds.length > 0 ? [Query.contains("id", memberIds)] : []
     );
 
-    const actUserCache = new Map<string, { name: string; email: string }>();
-    const populatedActivity = await Promise.all(
-      activity.documents.map(async (act) => {
-        const mem = members.documents.find(
-          (m) => m.$id === act.memberId || m.id === act.memberId
-        );
-        let memData = mem;
-        if (mem) {
-          if (mem.name && mem.email) {
-            memData = mem;
-          } else if (actUserCache.has(mem.userId)) {
-            const cached = actUserCache.get(mem.userId)!;
-            memData = { ...mem, name: cached.name, email: cached.email };
-          } else {
-            try {
-              const u = await users.get(mem.userId);
-              const info = { name: u.name || u.email || "Member", email: u.email || "" };
-              actUserCache.set(mem.userId, info);
-              memData = { ...mem, ...info };
-            } catch {
-              memData = mem;
-            }
-          }
-        }
-        return {
-          ...act,
-          member: memData,
-        };
-      })
-    );
+    const hydratedMembers = await hydrateWorkspaceMembers(members.documents);
+    const memberById = new Map(hydratedMembers.map((m) => [m.$id || m.id, m]));
+    const populatedActivity = activity.documents.map((act) => ({
+      ...act,
+      member: memberById.get(act.memberId),
+    }));
 
     return c.json({ data: { documents: populatedActivity, total: populatedActivity.length } });
   })
   // Task Links endpoints
   .get("/:taskId/links", withWorkspaceAuth({ resource: "task" }), async (c) => {
     const databases = c.get("databases");
+    const profile = c.get("permissionProfile");
+    const task = c.get("resolvedResource") as Task;
     const { taskId } = c.req.param();
+
+    if (
+      !can(profile, "tasks:view.all", {
+        projectId: task.projectId,
+        resource: { assigneeId: task.assigneeId, reporterId: task.reporterId },
+      })
+    ) {
+      return deny(c, "tasks:view.all");
+    }
 
     const links = await databases.listDocuments<TaskLink>(
       DATABASE_ID,
@@ -983,7 +959,7 @@ const app = new Hono()
       const profile = c.get("permissionProfile");
       const { workspaceId, name, color } = c.req.valid("json");
 
-      if (!can(profile, "tasks:edit.any")) {
+      if (!can(profile, "tasks:edit.any", { resource: { reporterId: "__workspace__" } })) {
         return deny(c, "tasks:edit.any");
       }
 

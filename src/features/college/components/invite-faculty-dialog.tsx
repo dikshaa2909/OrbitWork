@@ -57,7 +57,11 @@ export const InviteFacultyDialog: React.FC<InviteFacultyDialogProps> = ({
 
   const handleGenerate = () => {
     // Generate clean academic code prefix: e.g. FAC-XXXXXX
-    const randomSuffix = Math.random().toString(36).substring(2, 6).toUpperCase();
+    const bytes = new Uint8Array(6);
+    globalThis.crypto.getRandomValues(bytes);
+    const randomSuffix = Array.from(bytes, (b) => (b % 36).toString(36))
+      .join("")
+      .toUpperCase();
     const cleanDept = (deptTag || "ENG").replace(/[^A-Za-z0-9]/g, "").substring(0, 3).toUpperCase();
     const suggestedCode = `FAC-${cleanDept}-${randomSuffix}`;
 

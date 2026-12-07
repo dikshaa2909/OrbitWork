@@ -2,6 +2,7 @@
 
 import React, { useState } from "react";
 import { format } from "date-fns";
+import { safeExternalUrl } from "@/lib/sanitize";
 import {
   Award,
   CheckCircle2,
@@ -235,7 +236,7 @@ export const FacultyMilestoneEvaluation: React.FC<FacultyMilestoneEvaluationProp
                       <>
                         <span>•</span>
                         <a
-                          href={sub.file_url}
+                          href={safeExternalUrl(sub.file_url)}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="inline-flex items-center gap-1 text-primary hover:underline font-semibold"
@@ -291,7 +292,7 @@ export const FacultyMilestoneEvaluation: React.FC<FacultyMilestoneEvaluationProp
                 Submitted Deliverable Document:
               </span>
               <a
-                href={evaluatingSub.file_url}
+                href={safeExternalUrl(evaluatingSub.file_url)}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="text-primary hover:underline font-mono text-[11px] break-all block"

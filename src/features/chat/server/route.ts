@@ -1,8 +1,9 @@
-import { Hono, Context } from "hono";
+import { Hono } from "hono";
 import { z } from "zod";
 import { zValidator } from "@hono/zod-validator";
 
-import { withWorkspaceAuth } from "@/lib/auth-middleware";
+import { assertChannelAccess, deny, withWorkspaceAuth } from "@/lib/auth-middleware";
+import { sanitizeHtml } from "@/lib/sanitize";
 import {
   DATABASE_ID,
   CHANNELS_ID,
@@ -28,16 +29,6 @@ import {
   Message,
   MessageReaction,
 } from "../types";
-
-const deny = (c: Context, key: string) =>
-  c.json(
-    {
-      error: `Forbidden: '${key}' permission required`,
-      requiredPermission: key,
-      canRequest: true,
-    },
-    403
-  );
 
 const app = new Hono()
   // ===========================================================================
@@ -279,6 +270,24 @@ const app = new Hono()
         }
       }
 
+      if (projectId) {
+        const targetProject = await databases
+          .getDocument<{ workspaceId: string }>(DATABASE_ID, PROJECTS_ID, projectId)
+          .catch(() => null);
+        if (!targetProject || targetProject.workspaceId !== workspaceId) {
+          return c.json({ error: "Project does not belong to this workspace" }, 400);
+        }
+      }
+
+      if (teamId) {
+        const targetTeam = await databases
+          .getDocument<{ workspace_id: string }>(DATABASE_ID, ACADEMIC_TEAMS_ID, teamId)
+          .catch(() => null);
+        if (!targetTeam || targetTeam.workspace_id !== workspaceId) {
+          return c.json({ error: "Academic team does not belong to this workspace" }, 400);
+        }
+      }
+
       const adminDatabases = getAdminDatabases("chat:create-channel");
 
       // Check if DM already exists between these 2 users (batch lookup)
@@ -382,39 +391,20 @@ const app = new Hono()
     withWorkspaceAuth({ resource: "channel", includeCollegePersona: false }),
     async (c) => {
       const user = c.get("user");
-      const channel = c.get("resolvedResource") as Channel;
+      const member = c.get("member");
       const profile = c.get("permissionProfile");
       const { channelId } = c.req.param();
       const { limit, parentMessageId } = c.req.valid("query");
 
       const adminDatabases = getAdminDatabases("chat:get-messages");
-
-      const membership = await adminDatabases.listDocuments<ChannelMember>(
-        DATABASE_ID,
-        CHANNEL_MEMBERS_ID,
-        [
-          Query.equal("channel_id", channelId),
-          Query.equal("member_id", user.$id),
-        ]
-      );
-
-      const isMember = membership.documents.length > 0;
-
-      if (channel.type === "DM" && !isMember) {
-        return c.json({ error: "Forbidden: Not a participant of this direct message" }, 403);
+      const access = await assertChannelAccess(adminDatabases, channelId, user.$id, member.id, {
+        profile,
+        mode: "read",
+      });
+      if (!access.allowed) {
+        return c.json({ error: access.error }, access.status);
       }
-
-      if (channel.team_id && !isMember) {
-        return c.json({ error: "Forbidden: Academic team channels are restricted to group students and assigned faculty guide" }, 403);
-      }
-
-      if (
-        !isMember &&
-        channel.type !== "WORKSPACE" &&
-        !can(profile, "chat:channels.view_all")
-      ) {
-        return c.json({ error: "Forbidden: Not a member of this channel" }, 403);
-      }
+      const channel = access.channel;
 
       // Query messages
       const queries = [
@@ -619,34 +609,22 @@ const app = new Hono()
     withWorkspaceAuth({ resource: "channel", includeCollegePersona: false }),
     async (c) => {
       const user = c.get("user");
-      const channel = c.get("resolvedResource") as Channel;
+      const member = c.get("member");
+      const profile = c.get("permissionProfile");
       const { channelId } = c.req.param();
       const { body, parentMessageId, taskId } = c.req.valid("json");
 
       const adminDatabases = getAdminDatabases("chat:create-message");
-
-      // Check membership
-      const membership = await adminDatabases.listDocuments<ChannelMember>(
-        DATABASE_ID,
-        CHANNEL_MEMBERS_ID,
-        [
-          Query.equal("channel_id", channelId),
-          Query.equal("member_id", user.$id),
-        ]
-      );
-
-      const isMember = membership.documents.length > 0;
-
-      if (channel.type === "DM" && !isMember) {
-        return c.json({ error: "Forbidden: Not in this DM" }, 403);
-      }
-
-      if (channel.team_id && !isMember) {
-        return c.json({ error: "Forbidden: Academic team channels are restricted to group students and assigned faculty guide" }, 403);
+      const access = await assertChannelAccess(adminDatabases, channelId, user.$id, member.id, {
+        profile,
+        mode: "write",
+      });
+      if (!access.allowed) {
+        return c.json({ error: access.error }, access.status);
       }
 
       // If workspace channel and not joined, auto-join
-      if (channel.type === "WORKSPACE" && !isMember) {
+      if (access.channel.type === "WORKSPACE" && !access.isMember) {
         await adminDatabases.createDocument<ChannelMember>(
           DATABASE_ID,
           CHANNEL_MEMBERS_ID,
@@ -660,6 +638,7 @@ const app = new Hono()
         );
       }
 
+      const sanitizedBody = sanitizeHtml(body);
       const messageId = ID.unique();
       const newMessage = await adminDatabases.createDocument<Message>(
         DATABASE_ID,
@@ -670,7 +649,7 @@ const app = new Hono()
           channel_id: channelId,
           author_id: user.$id,
           parent_message_id: parentMessageId || null,
-          body,
+          body: sanitizedBody,
           task_id: taskId || null,
           created_at: new Date().toISOString(),
         }
@@ -711,6 +690,8 @@ const app = new Hono()
     }),
     async (c) => {
       const user = c.get("user");
+      const member = c.get("member");
+      const profile = c.get("permissionProfile");
       const { messageId } = c.req.param();
       const { emoji } = c.req.valid("json");
 
@@ -721,6 +702,17 @@ const app = new Hono()
         .catch(() => null);
 
       if (!message) return c.json({ error: "Message not found" }, 404);
+
+      const access = await assertChannelAccess(
+        adminDatabases,
+        message.channel_id,
+        user.$id,
+        member.id,
+        { profile, mode: "write" }
+      );
+      if (!access.allowed) {
+        return c.json({ error: access.error }, access.status);
+      }
 
       // Check if user already added this reaction
       const existing = await adminDatabases.listDocuments<MessageReaction>(
@@ -791,6 +783,8 @@ const app = new Hono()
       },
     }),
     async (c) => {
+      const user = c.get("user");
+      const member = c.get("member");
       const databases = c.get("databases");
       const workspaceId = c.get("workspaceId");
       const profile = c.get("permissionProfile");
@@ -805,6 +799,17 @@ const app = new Hono()
 
       if (!message) return c.json({ error: "Message not found" }, 404);
 
+      const access = await assertChannelAccess(
+        adminDatabases,
+        message.channel_id,
+        user.$id,
+        member.id,
+        { profile, mode: "write" }
+      );
+      if (!access.allowed) {
+        return c.json({ error: access.error }, access.status);
+      }
+
       if (!can(profile, "tasks:create", { projectId })) {
         return deny(c, "tasks:create");
       }
@@ -818,9 +823,10 @@ const app = new Hono()
 
       // Generate task from message (strictly write public.members.id TEXT for assigneeId & reporterId)
       const taskId = ID.unique();
+      const sanitizedBody = sanitizeHtml(message.body);
       const taskName =
         title?.trim() ||
-        message.body.slice(0, 60).replace(/<[^>]*>/g, "") ||
+        sanitizedBody.slice(0, 60).replace(/<[^>]*>/g, "") ||
         "Converted Task from Chat";
 
       const newTask = await adminDatabases.createDocument(
@@ -832,7 +838,7 @@ const app = new Hono()
           name: taskName,
           workspaceId,
           projectId,
-          description: message.body,
+          description: sanitizedBody,
           status: "TODO",
           assigneeId: profile.id,
           reporterId: profile.id,

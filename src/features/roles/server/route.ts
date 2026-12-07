@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { z } from "zod";
 import { zValidator } from "@hono/zod-validator";
 
-import { ID, Query, createAdminClient } from "@/lib/supabase";
+import { ID, Query } from "@/lib/supabase";
 import { withWorkspaceAuth } from "@/lib/auth-middleware";
 import {
   DATABASE_ID,
@@ -11,8 +11,13 @@ import {
   ROLE_PERMISSIONS_ID,
   ROLES_ID,
 } from "@/config";
-import { can, getEffectivePermissions } from "@/lib/permissions/engine";
-import { logPermissionAudit } from "@/lib/permissions/server";
+import {
+  assertCanAssignRole,
+  can,
+  getEffectivePermissions,
+  isProfileOwner,
+} from "@/lib/permissions/engine";
+import { hydrateWorkspaceMembers, logPermissionAudit } from "@/lib/permissions/server";
 import { HIERARCHY_LEVELS } from "@/lib/permissions/catalog";
 import {
   cloneRoleSchema,
@@ -223,13 +228,23 @@ const app = new Hono()
       const { name, description, color, level, permissions } = c.req.valid("json");
 
       // Cannot modify Owner role unless actor is Owner
-      if (existingRole.level === HIERARCHY_LEVELS.OWNER && profile.role.level !== HIERARCHY_LEVELS.OWNER) {
+      if (existingRole.level === HIERARCHY_LEVELS.OWNER && !isProfileOwner(profile, c.get("workspace"))) {
         return c.json({ error: "Forbidden: only the workspace owner can modify the Owner role" }, 403);
       }
 
-      // Anti-escalation check
+      // Anti-escalation check for both existing role level and incoming level
+      const effectiveTargetLevel =
+        level !== undefined && !existingRole.isSystem
+          ? Math.min(existingRole.level, level)
+          : existingRole.level;
+
+      const levelCheck = assertCanAssignRole(profile, effectiveTargetLevel, c.get("workspace"));
+      if (!levelCheck.allowed) {
+        return c.json({ error: levelCheck.reason || "Forbidden: privilege escalation prevented" }, 403);
+      }
+
       const isAllowed = can(profile, "roles:manage", {
-        targetRoleLevel: existingRole.level,
+        targetRoleLevel: effectiveTargetLevel,
         requestedPermissions: permissions,
       });
 
@@ -383,16 +398,27 @@ const app = new Hono()
       const { roleId } = c.req.param();
       const { name } = c.req.valid("json");
 
-      if (!can(profile, "roles:manage")) {
-        return c.json({ error: "Forbidden" }, 403);
-      }
-
-      // Fetch source permissions
       const permsDocs = await databases.listDocuments<{ permissionKey: string; allowed: boolean }>(
         DATABASE_ID,
         ROLE_PERMISSIONS_ID,
         [Query.equal("roleId", roleId), Query.equal("allowed", true)]
       );
+      const sourcePermKeys = permsDocs.documents.map((p) => p.permissionKey);
+      const clonedLevel = Math.max(existingRole.level, HIERARCHY_LEVELS.PROJECT_MANAGER);
+
+      const levelCheck = assertCanAssignRole(profile, clonedLevel, c.get("workspace"));
+      if (!levelCheck.allowed || (!isProfileOwner(profile, c.get("workspace")) && existingRole.level <= profile.role.level)) {
+        return c.json({ error: "Forbidden: cannot clone a role at or above your privilege level" }, 403);
+      }
+
+      if (
+        !can(profile, "roles:manage", {
+          targetRoleLevel: clonedLevel,
+          requestedPermissions: sourcePermKeys,
+        })
+      ) {
+        return c.json({ error: "Forbidden: cannot clone permissions you do not hold" }, 403);
+      }
 
       const newRoleId = ID.unique();
       const newRole = await databases.createDocument<Role>(DATABASE_ID, ROLES_ID, newRoleId, {
@@ -401,13 +427,13 @@ const app = new Hono()
         description: `Copy of ${existingRole.name}`,
         color: existingRole.color || "#6366f1",
         isSystem: false,
-        level: Math.max(existingRole.level, HIERARCHY_LEVELS.PROJECT_MANAGER), // Custom clones cannot be level 0/10
+        level: clonedLevel,
       });
 
-      for (const p of permsDocs.documents) {
+      for (const permKey of sourcePermKeys) {
         await databases.createDocument(DATABASE_ID, ROLE_PERMISSIONS_ID, ID.unique(), {
           roleId: newRoleId,
-          permissionKey: p.permissionKey,
+          permissionKey: permKey,
           allowed: true,
         });
       }
@@ -424,7 +450,6 @@ const app = new Hono()
     async (c) => {
       const databases = c.get("databases");
       const profile = c.get("permissionProfile");
-      const { users } = await createAdminClient();
       const { workspaceId, limit } = c.req.valid("query");
 
       if (!can(profile, "audit:view")) {
@@ -432,43 +457,51 @@ const app = new Hono()
       }
 
       try {
+        const parsedLimit = Math.min(Math.max(parseInt(limit || "50", 10) || 50, 1), 100);
         const auditDocs = await databases.listDocuments(
           DATABASE_ID,
           PERMISSION_AUDIT_ID,
           [
             Query.equal("workspaceId", workspaceId),
             Query.orderDesc("created_at"),
-            Query.limit(limit ? parseInt(limit, 10) : 50),
+            Query.limit(parsedLimit),
           ]
         );
 
-        // Populate actor names
-        const populated = await Promise.all(
-          auditDocs.documents.map(async (doc: Record<string, unknown>) => {
-            let actorName = "System";
-            let actorEmail = "";
-            if (doc.actorMemberId) {
-              try {
-                const member = await databases.getDocument<{ userId: string }>(
-                  DATABASE_ID,
-                  MEMBERS_ID,
-                  doc.actorMemberId as string
-                );
-                const u = await users.get(member.userId);
-                actorName = u.name || u.email;
-                actorEmail = u.email;
-              } catch {
-                // ignore
-              }
-            }
-
-            return {
-              ...doc,
-              actorName,
-              actorEmail,
-            };
-          })
+        const actorIds = Array.from(
+          new Set(
+            auditDocs.documents
+              .map((d: Record<string, unknown>) => d.actorMemberId as string | undefined)
+              .filter((id): id is string => Boolean(id))
+          )
         );
+
+        const actorMap = new Map<string, { name: string; email: string }>();
+        if (actorIds.length > 0) {
+          const memberDocs = await databases.listDocuments<{ id?: string; $id?: string; userId: string }>(
+            DATABASE_ID,
+            MEMBERS_ID,
+            [Query.equal("workspaceId", workspaceId), Query.contains("id", actorIds)]
+          );
+          const hydratedActors = await hydrateWorkspaceMembers(memberDocs.documents);
+          for (const actor of hydratedActors) {
+            const aId = actor.$id || actor.id;
+            if (aId) {
+              actorMap.set(aId, { name: actor.name, email: actor.email });
+            }
+          }
+        }
+
+        const populated = auditDocs.documents.map((doc: Record<string, unknown>) => {
+          const info = doc.actorMemberId
+            ? actorMap.get(doc.actorMemberId as string)
+            : undefined;
+          return {
+            ...doc,
+            actorName: info?.name || "System",
+            actorEmail: info?.email || "",
+          };
+        });
 
         return c.json({ data: populated });
       } catch {

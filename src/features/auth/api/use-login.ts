@@ -4,6 +4,7 @@ import { InferRequestType, InferResponseType } from "hono";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 
 import { client } from "@/lib/rpc";
+import { safeRedirectPath } from "@/lib/sanitize";
 
 type ResponseType = InferResponseType<typeof client.api.auth.login["$post"]>;
 type RequestType = InferRequestType<typeof client.api.auth.login["$post"]>;
@@ -29,7 +30,7 @@ export const useLogin = () => {
     },
     onSuccess: () => {
       toast.success("Logged in");
-      const redirectUrl = searchParams.get("redirect") || "/";
+      const redirectUrl = safeRedirectPath(searchParams.get("redirect"));
       router.push(redirectUrl);
       router.refresh();
       queryClient.invalidateQueries({ queryKey: ["current"] });

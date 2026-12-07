@@ -3,6 +3,11 @@ import "server-only";
 import { createClient, SupabaseClient } from "@supabase/supabase-js";
 import { cookies } from "next/headers";
 import { AUTH_COOKIE } from "@/features/auth/constants";
+import {
+  ALLOWED_IMAGE_MIME_TYPES,
+  detectRasterImageFormat,
+  MAX_IMAGE_FILE_BYTES,
+} from "@/lib/upload";
 
 export const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL || "";
 export const SUPABASE_ANON_KEY =
@@ -160,6 +165,16 @@ export function getSupabaseAdminClient(): SupabaseClient {
     },
   });
   return cachedAdminClient;
+}
+
+export async function revokeSupabaseSession(accessToken?: string): Promise<void> {
+  if (!accessToken) return;
+  try {
+    const adminClient = getSupabaseAdminClient();
+    await adminClient.auth.admin.signOut(accessToken, "global");
+  } catch {
+    // Token may already be expired or revoked
+  }
 }
 
 export async function getAuthenticatedUser(
@@ -444,26 +459,39 @@ export function getAdminDatabases(reason?: string): Databases {
   return cachedAdminDatabases;
 }
 
-const fileBuffersCache = new Map<string, Buffer>();
-
 export const createStorageClient = (client: SupabaseClient) => {
+  const allowedMimes = new Set<string>(ALLOWED_IMAGE_MIME_TYPES);
+
   return {
     async createFile(bucketId: string, fileId: string, file: File) {
-      const ext = file.name ? file.name.split(".").pop() : "png";
-      const fileName = `${fileId}.${ext}`;
+      if (!file || file.size <= 0 || file.size > MAX_IMAGE_FILE_BYTES) {
+        throw new Error("Image file must be non-empty and 2MB or smaller");
+      }
+
+      if (!allowedMimes.has(file.type)) {
+        throw new Error("Unsupported image type. Only PNG, JPEG, and WEBP are allowed");
+      }
 
       const arrayBuffer = await file.arrayBuffer();
-      const buffer = Buffer.from(arrayBuffer);
-      fileBuffersCache.set(fileName, buffer);
-      fileBuffersCache.set(fileId, buffer);
+      const bytes = new Uint8Array(arrayBuffer);
+      const detected = detectRasterImageFormat(bytes);
+      if (!detected || detected.mime !== file.type) {
+        throw new Error("Invalid or mismatched raster image contents");
+      }
 
-      try {
-        await client.storage.from(bucketId).upload(fileName, buffer, {
-          contentType: file.type || "image/png",
-          upsert: true,
-        });
-      } catch (err) {
-        console.warn("Storage upload notice:", err);
+      const fileName = `${fileId}.${detected.ext}`;
+      const payloadSlice = bytes.buffer.slice(
+        bytes.byteOffset,
+        bytes.byteOffset + bytes.byteLength
+      );
+
+      const { error } = await client.storage.from(bucketId).upload(fileName, payloadSlice, {
+        contentType: detected.mime,
+        upsert: true,
+      });
+
+      if (error) {
+        throw new Error(`Storage upload failed: ${error.message}`);
       }
 
       return {
@@ -478,20 +506,11 @@ export const createStorageClient = (client: SupabaseClient) => {
     },
 
     async getFilePreview(bucketId: string, fileId: string): Promise<ArrayBuffer> {
-      if (fileBuffersCache.has(fileId)) {
-        return fileBuffersCache.get(fileId)!.buffer as ArrayBuffer;
+      const { data, error } = await client.storage.from(bucketId).download(fileId);
+      if (error || !data) {
+        return new ArrayBuffer(0);
       }
-
-      try {
-        const { data } = await client.storage.from(bucketId).download(fileId);
-        if (data) {
-          return await data.arrayBuffer();
-        }
-      } catch {
-        // Fallback
-      }
-
-      return new ArrayBuffer(0);
+      return await data.arrayBuffer();
     },
   };
 };
@@ -548,7 +567,12 @@ export async function createSessionClient() {
     throw new Error("Unauthorized");
   }
 
-  const client = getSupabaseAdminClient();
+  const effectiveAccessToken =
+    (auth.session as { access_token?: string } | undefined)?.access_token ||
+    accessToken;
+
+  // Use the user-scoped client (with the authenticated JWT) so Postgres RLS applies
+  const client = getSupabaseClient(effectiveAccessToken);
 
   return {
     get account(): Account {
@@ -557,7 +581,7 @@ export async function createSessionClient() {
           return auth.user;
         },
         async deleteSession() {
-          // Cookie cleared on route
+          await revokeSupabaseSession(effectiveAccessToken);
         },
       };
     },

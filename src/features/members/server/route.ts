@@ -2,11 +2,12 @@ import { z } from "zod";
 import { Hono } from "hono";
 import { zValidator } from "@hono/zod-validator";
 
-import { createAdminClient, Query } from "@/lib/supabase";
+import { Query } from "@/lib/supabase";
 import { DATABASE_ID, MEMBERS_ID, ROLES_ID } from "@/config";
-import { withWorkspaceAuth } from "@/lib/auth-middleware";
-import { isReportOf } from "@/lib/permissions/engine";
-import { logPermissionAudit } from "@/lib/permissions/server";
+import { deny, withWorkspaceAuth } from "@/lib/auth-middleware";
+import { HIERARCHY_LEVELS } from "@/lib/permissions/catalog";
+import { assertCanAssignRole, isProfileOwner, isReportOf } from "@/lib/permissions/engine";
+import { hydrateWorkspaceMembers, logPermissionAudit } from "@/lib/permissions/server";
 import { Role } from "@/features/roles/types";
 
 import { Member, MemberRole } from "../types";
@@ -15,37 +16,35 @@ const app = new Hono()
   .get(
     "/",
     zValidator("query", z.object({ workspaceId: z.string() })),
-    withWorkspaceAuth(),
+    withWorkspaceAuth({ permission: "members:view" }),
     async (c) => {
-      const { users } = await createAdminClient();
       const databases = c.get("databases");
       const { workspaceId } = c.req.valid("query");
 
-      const members = await databases.listDocuments<Member>(
-        DATABASE_ID,
-        MEMBERS_ID,
-        [Query.equal("workspaceId", workspaceId)]
-      );
+      const [members, rolesRes] = await Promise.all([
+        databases.listDocuments<Member>(
+          DATABASE_ID,
+          MEMBERS_ID,
+          [Query.equal("workspaceId", workspaceId)]
+        ),
+        databases
+          .listDocuments<Role & { $id?: string }>(DATABASE_ID, ROLES_ID, [
+            Query.equal("workspaceId", workspaceId),
+          ])
+          .catch(() => ({ documents: [] as Array<Role & { $id?: string }> })),
+      ]);
 
-      const populatedMembers = await Promise.all(
-        members.documents.map(async (member) => {
-          const user = await users.get(member.userId);
-          let roleName = member.role as string;
-          if (member.roleId) {
-            const roleDoc = await databases
-              .getDocument<{ name: string }>(DATABASE_ID, ROLES_ID, member.roleId)
-              .catch(() => null);
-            if (roleDoc) roleName = roleDoc.name;
-          }
+      const roleNameMap = new Map<string, string>();
+      for (const r of rolesRes.documents) {
+        const rId = r.$id || r.id;
+        if (rId) roleNameMap.set(rId, r.name);
+      }
 
-          return {
-            ...member,
-            name: user.name || user.email,
-            email: user.email,
-            roleName,
-          };
-        })
-      );
+      const hydrated = await hydrateWorkspaceMembers(members.documents);
+      const populatedMembers = hydrated.map((member) => ({
+        ...member,
+        roleName: (member.roleId && roleNameMap.get(member.roleId)) || (member.role as string),
+      }));
 
       return c.json({
         data: {
@@ -148,9 +147,7 @@ const app = new Hono()
         [Query.equal("workspaceId", memberToUpdate.workspaceId)]
       );
 
-      const isActorOwner =
-        profile.isWorkspaceOwner === true ||
-        (profile.role.isSystem && profile.role.level === 0);
+      const isActorOwner = isProfileOwner(profile, workspace);
 
       const isTargetOwner = workspace.userId === memberToUpdate.userId;
       if (isTargetOwner && !isActorOwner) {
@@ -159,7 +156,7 @@ const app = new Hono()
 
       // Anti-escalation: Target member's current level check
       if (!isActorOwner) {
-        let targetCurrentLevel = 50; // default member
+        let targetCurrentLevel: number = HIERARCHY_LEVELS.MEMBER;
         if (memberToUpdate.roleId) {
           const curRole = await databases
             .getDocument<Role>(DATABASE_ID, ROLES_ID, memberToUpdate.roleId)
@@ -167,6 +164,8 @@ const app = new Hono()
           if (curRole && curRole.level !== undefined) {
             targetCurrentLevel = curRole.level;
           }
+        } else if (memberToUpdate.role === MemberRole.ADMIN) {
+          targetCurrentLevel = HIERARCHY_LEVELS.ADMIN;
         }
         if (targetCurrentLevel <= profile.role.level) {
           return c.json(
@@ -178,16 +177,34 @@ const app = new Hono()
         }
       }
 
-      // Anti-escalation: New role check (reject role at or above actor's level)
-      if (roleId && !isActorOwner) {
-        const targetRole = await databases.getDocument<Role>(DATABASE_ID, ROLES_ID, roleId);
-        if (targetRole && targetRole.level <= profile.role.level) {
-          return c.json(
-            {
-              error: `Cannot assign role of level ${targetRole.level} at or above your level ${profile.role.level}`,
-            },
-            403
-          );
+      // Anti-escalation: New base `role` check (blocks Admin -> OWNER promotion)
+      if (role !== undefined) {
+        const baseRoleLevelMap: Record<MemberRole, number> = {
+          [MemberRole.OWNER]: HIERARCHY_LEVELS.OWNER,
+          [MemberRole.ADMIN]: HIERARCHY_LEVELS.ADMIN,
+          [MemberRole.PROJECT_MANAGER]: HIERARCHY_LEVELS.PROJECT_MANAGER,
+          [MemberRole.MEMBER]: HIERARCHY_LEVELS.MEMBER,
+          [MemberRole.VIEWER]: HIERARCHY_LEVELS.VIEWER,
+          [MemberRole.GUEST]: HIERARCHY_LEVELS.GUEST,
+        };
+        const targetBaseLevel = baseRoleLevelMap[role] ?? HIERARCHY_LEVELS.MEMBER;
+        const roleCheck = assertCanAssignRole(profile, targetBaseLevel, workspace);
+        if (!roleCheck.allowed) {
+          return deny(c, roleCheck.reason || "Cannot assign target role");
+        }
+      }
+
+      // Anti-escalation: New `roleId` check (same workspace + hierarchy level check)
+      if (roleId) {
+        const targetRole = await databases
+          .getDocument<Role>(DATABASE_ID, ROLES_ID, roleId)
+          .catch(() => null);
+        if (!targetRole || targetRole.workspaceId !== memberToUpdate.workspaceId) {
+          return c.json({ error: "Role not found in this workspace" }, 400);
+        }
+        const roleIdCheck = assertCanAssignRole(profile, targetRole.level, workspace);
+        if (!roleIdCheck.allowed) {
+          return deny(c, roleIdCheck.reason || "Cannot assign target roleId");
         }
       }
 
@@ -195,7 +212,7 @@ const app = new Hono()
         return c.json({ error: "Cannot downgrade the only member" }, 400);
       }
 
-      // Check circular reporting line
+      // Check circular & cross-workspace reporting line
       if (reportsToId) {
         if (reportsToId === memberId) {
           return c.json({ error: "Member cannot report to themselves" }, 400);
@@ -205,6 +222,9 @@ const app = new Hono()
           const mId = (m.id || (m as unknown as { $id?: string }).$id) as string;
           const rId = (m as Record<string, unknown>).reportsToId as string | null | undefined;
           lookupMap.set(mId, { id: mId, reportsToId: rId || null });
+        }
+        if (!lookupMap.has(reportsToId)) {
+          return c.json({ error: "Manager must belong to this workspace" }, 400);
         }
         if (isReportOf(memberId, reportsToId, lookupMap)) {
           return c.json({ error: "Circular reporting hierarchy detected" }, 400);

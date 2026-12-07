@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
+import { sanitizeHtml } from "@/lib/sanitize";
 import {
   Dialog,
   DialogContent,
@@ -114,7 +115,7 @@ export const ConvertToTaskDialog: React.FC<ConvertToTaskDialogProps> = ({
               <span className="font-semibold block mb-1">Message content:</span>
               <div
                 dangerouslySetInnerHTML={{
-                  __html: message.body.slice(0, 300),
+                  __html: sanitizeHtml(message.body.slice(0, 300)),
                 }}
               />
             </div>

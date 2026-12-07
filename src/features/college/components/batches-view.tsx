@@ -3,6 +3,7 @@
 import React, { useState, useEffect } from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
+import { escapeCsvCell } from "@/lib/sanitize";
 import { useSearchParams } from "next/navigation";
 import {
   GraduationCap,
@@ -155,19 +156,19 @@ export const BatchesView: React.FC<BatchesViewProps> = ({ workspaceId }) => {
 
       // Construct CSV
       const headers = ["Team Code", "Project Title", "Members", "Guides", ...milestoneHeaders, "Total Marks"];
-      const csvRows = [headers.join(",")];
+      const csvRows = [headers.map(escapeCsvCell).join(",")];
 
       for (const r of rows) {
         const milestoneVals = milestoneHeaders.map((h: string) => r.milestones[h] || 0);
         const row = [
-          `"${r.teamCode}"`,
-          `"${r.title.replace(/"/g, '""')}"`,
+          r.teamCode,
+          r.title,
           r.memberCount,
           r.guideCount,
           ...milestoneVals,
           r.totalMarks,
         ];
-        csvRows.push(row.join(","));
+        csvRows.push(row.map(escapeCsvCell).join(","));
       }
 
       const csvContent = "data:text/csv;charset=utf-8," + encodeURIComponent(csvRows.join("\n"));

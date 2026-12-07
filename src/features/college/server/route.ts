@@ -4,6 +4,7 @@ import { zValidator } from "@hono/zod-validator";
 
 import { verifyWorkspaceMemberId, withWorkspaceAuth } from "@/lib/auth-middleware";
 import { promoteAcademicTeamLead } from "@/lib/college/team-lead";
+import { generateSecureInviteCode } from "@/lib/invite-code";
 import {
   DATABASE_ID,
   BATCHES_ID,
@@ -683,7 +684,7 @@ const app = new Hono()
 
       // 4. Generate unique 6-character student_join_code bound specifically to this group
       const cleanPrefix = teamCode.replace(/[^A-Za-z0-9]/g, "").substring(0, 5).toUpperCase() || "GRP";
-      const randomSuffix = Math.random().toString(36).substring(2, 6).toUpperCase();
+      const randomSuffix = generateSecureInviteCode(6);
       const studentJoinCode = `${cleanPrefix}-${randomSuffix}`;
 
       try {

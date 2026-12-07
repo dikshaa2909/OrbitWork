@@ -2,6 +2,7 @@
 
 import React, { useState } from "react";
 import { format } from "date-fns";
+import { escapeCsvCell, safeExternalUrl } from "@/lib/sanitize";
 import {
   Award,
   CheckCircle2,
@@ -118,19 +119,19 @@ export const HodMilestonesOverview: React.FC<HodMilestonesOverviewProps> = ({
       const { batchName, department, academicYear, milestoneHeaders, rows } = json.data;
 
       const headers = ["Team Code", "Project Title", "Members", "Guides", ...milestoneHeaders, "Total Marks"];
-      const csvRows = [headers.join(",")];
+      const csvRows = [headers.map(escapeCsvCell).join(",")];
 
       for (const r of rows) {
         const milestoneVals = milestoneHeaders.map((h: string) => r.milestones[h] || 0);
         const row = [
-          `"${r.teamCode}"`,
-          `"${r.title.replace(/"/g, '""')}"`,
+          r.teamCode,
+          r.title,
           r.memberCount,
           r.guideCount,
           ...milestoneVals,
           r.totalMarks,
         ];
-        csvRows.push(row.join(","));
+        csvRows.push(row.map(escapeCsvCell).join(","));
       }
 
       const csvContent = "data:text/csv;charset=utf-8," + encodeURIComponent(csvRows.join("\n"));
@@ -427,7 +428,7 @@ export const HodMilestonesOverview: React.FC<HodMilestonesOverviewProps> = ({
                   Submitted Deliverable:
                 </span>
                 <a
-                  href={selectedCell.cell.file_url}
+                  href={safeExternalUrl(selectedCell.cell.file_url)}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="text-primary hover:underline font-mono break-all text-[11px] block"

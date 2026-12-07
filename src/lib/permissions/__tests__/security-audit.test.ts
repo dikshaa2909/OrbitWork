@@ -8,7 +8,22 @@ import { TaskStatus } from "@/features/tasks/types";
 import { Workspace } from "@/features/workspaces/types";
 import { queryKeys } from "@/lib/query-keys";
 import { HIERARCHY_LEVELS } from "@/lib/permissions/catalog";
-import type { MemberPermissionProfile } from "@/lib/permissions/engine";
+import {
+  assertCanAssignRole,
+  isProfileOwner,
+  type MemberPermissionProfile,
+} from "@/lib/permissions/engine";
+import {
+  escapeCsvCell,
+  httpUrlSchema,
+  safeExternalUrl,
+  safeRedirectPath,
+  sanitizeHtml,
+} from "@/lib/sanitize";
+import {
+  detectRasterImageFormat,
+  optionalImageFieldSchema,
+} from "@/lib/upload";
 import type { Databases } from "@/lib/supabase";
 
 const collegeWorkspace: Workspace = {
@@ -215,4 +230,98 @@ test("All Hono workspace routes migrated off sessionMiddleware to withWorkspaceA
       `${relPath} should use withWorkspaceAuth instead of raw sessionMiddleware`
     );
   }
+});
+
+test("Phase 1A invariants: no hardcoded JWT secret, no Math.random in invite generators, middleware & 014 migration exist", () => {
+  const httpTest = fs.readFileSync(
+    path.join(process.cwd(), "src/lib/permissions/__tests__/http-integration.test.ts"),
+    "utf8"
+  );
+  assert.strictEqual(httpTest.includes("eyJhbGciOi"), false);
+
+  for (const rel of [
+    "src/lib/utils.ts",
+    "src/lib/invite-code.ts",
+    "src/features/invite-links/server/route.ts",
+    "src/features/college/server/route.ts",
+  ]) {
+    const src = fs.readFileSync(path.join(process.cwd(), rel), "utf8");
+    assert.strictEqual(src.includes("Math.random"), false, `${rel} must not use Math.random`);
+  }
+
+  assert.strictEqual(
+    fs.existsSync(path.join(process.cwd(), "src/middleware.ts")),
+    true
+  );
+  const mig014 = fs.readFileSync(
+    path.join(process.cwd(), "supabase/migrations/014_security_rls_and_identity_hardening.sql"),
+    "utf8"
+  );
+  assert.ok(mig014.includes("REVOKE ALL ON FUNCTION public.seed_workspace_roles(TEXT) FROM PUBLIC"));
+  assert.ok(mig014.includes("ALTER FUNCTION public.handle_new_user() SET search_path = public"));
+});
+
+test("Phase 1B sanitization: HTML XSS, external URLs, redirects, CSV formula injection", () => {
+  const dirty = '<p>Hello <img src=x onerror="alert(1)" /> <script>alert(1)</script><a href="javascript:alert(1)">bad</a><a href="https://example.com">ok</a></p>';
+  const clean = sanitizeHtml(dirty);
+  assert.strictEqual(clean.includes("<script"), false);
+  assert.strictEqual(clean.includes("onerror"), false);
+  assert.strictEqual(clean.includes("javascript:"), false);
+  assert.ok(clean.includes("https://example.com"));
+
+  assert.strictEqual(safeExternalUrl("javascript:alert(1)"), "#");
+  assert.strictEqual(safeExternalUrl("data:text/html,<script>1</script>"), "#");
+  assert.strictEqual(safeExternalUrl("https://github.com/org/repo"), "https://github.com/org/repo");
+
+  assert.strictEqual(httpUrlSchema.safeParse("javascript:alert(1)").success, false);
+  assert.strictEqual(httpUrlSchema.safeParse("https://docs.google.com/doc/1").success, true);
+
+  assert.strictEqual(safeRedirectPath("//evil.com/phish"), "/");
+  assert.strictEqual(safeRedirectPath("https://evil.com"), "/");
+  assert.strictEqual(safeRedirectPath("/workspaces/ws-1?tab=tasks"), "/workspaces/ws-1?tab=tasks");
+
+  assert.strictEqual(escapeCsvCell('=CMD("calc")'), `"'=CMD(""calc"")"`);
+  assert.strictEqual(escapeCsvCell("+SUM(A1:A2)"), `"'` + `+SUM(A1:A2)"`);
+  assert.strictEqual(escapeCsvCell("\t@evil"), `"'` + `\t@evil"`);
+});
+
+test("Phase 1B uploads & role hierarchy: reject SVG/oversized files and enforce strict role levels", () => {
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+  assert.deepStrictEqual(detectRasterImageFormat(pngBytes), { ext: "png", mime: "image/png" });
+
+  const svgBytes = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+  assert.strictEqual(detectRasterImageFormat(svgBytes), null);
+
+  const svgFile = new File([svgBytes], "xss.svg", { type: "image/svg+xml" });
+  assert.strictEqual(optionalImageFieldSchema.safeParse(svgFile).success, false);
+
+  const validPng = new File([pngBytes], "logo.png", { type: "image/png" });
+  assert.strictEqual(optionalImageFieldSchema.safeParse(validPng).success, true);
+
+  // Admin cannot assign Admin (level 10) or Owner (level 0)
+  const adminProfile: MemberPermissionProfile = {
+    id: "mem-admin",
+    userId: "auth-admin-uuid",
+    workspaceId: "ws-college-1",
+    role: {
+      name: "Admin",
+      level: HIERARCHY_LEVELS.ADMIN,
+      isSystem: true,
+      permissions: ["members:edit_role"],
+    },
+  };
+  assert.strictEqual(isProfileOwner(adminProfile, collegeWorkspace), false);
+  assert.strictEqual(assertCanAssignRole(adminProfile, HIERARCHY_LEVELS.OWNER, collegeWorkspace).allowed, false);
+  assert.strictEqual(assertCanAssignRole(adminProfile, HIERARCHY_LEVELS.ADMIN, collegeWorkspace).allowed, false);
+  assert.strictEqual(assertCanAssignRole(adminProfile, HIERARCHY_LEVELS.PROJECT_MANAGER, collegeWorkspace).allowed, true);
+
+  // Only true workspace.userId passes creator-owner check to assign level 0
+  assert.strictEqual(isProfileOwner(hodProfile, collegeWorkspace), true);
+  assert.strictEqual(assertCanAssignRole(hodProfile, HIERARCHY_LEVELS.OWNER, collegeWorkspace).allowed, false);
+
+  const trueOwnerProfile: MemberPermissionProfile = {
+    ...hodProfile,
+    userId: collegeWorkspace.userId,
+  };
+  assert.strictEqual(assertCanAssignRole(trueOwnerProfile, HIERARCHY_LEVELS.OWNER, collegeWorkspace).allowed, true);
 });

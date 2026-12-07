@@ -56,6 +56,8 @@ export interface CollegeGateDecision {
   verified_by?: string | null;
   verified_at?: string | null;
   isGateIntercepted: boolean;
+  /** Ready-to-spread persistence fields for task creation / updates. */
+  gateFields: Record<string, unknown>;
 }
 
 /**
@@ -85,6 +87,7 @@ export async function enforceCollegeTaskGate(params: {
     return {
       status: requestedStatus,
       isGateIntercepted: false,
+      gateFields: { status: requestedStatus },
     };
   }
 
@@ -108,6 +111,12 @@ export async function enforceCollegeTaskGate(params: {
         verified_by: profile.id,
         verified_at: nowIso,
         isGateIntercepted: false,
+        gateFields: {
+          status: TaskStatus.DONE,
+          verified_by: profile.id,
+          verified_at: nowIso,
+          verification_status: "APPROVED",
+        },
       };
     }
 
@@ -117,6 +126,12 @@ export async function enforceCollegeTaskGate(params: {
       verified_by: null,
       verified_at: null,
       isGateIntercepted: true,
+      gateFields: {
+        status: TaskStatus.IN_REVIEW,
+        verified_by: null,
+        verified_at: null,
+        verification_status: "PENDING_GUIDE_REVIEW",
+      },
     };
   }
 
@@ -126,11 +141,18 @@ export async function enforceCollegeTaskGate(params: {
       verified_by: null,
       verified_at: null,
       isGateIntercepted: false,
+      gateFields: {
+        status: TaskStatus.IN_REVIEW,
+        verified_by: null,
+        verified_at: null,
+        verification_status: "PENDING_GUIDE_REVIEW",
+      },
     };
   }
 
   return {
     status: requestedStatus,
     isGateIntercepted: false,
+    gateFields: { status: requestedStatus },
   };
 }

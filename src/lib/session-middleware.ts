@@ -12,6 +12,7 @@ import {
   getSupabaseAdminClient,
   getSupabaseClient,
   parseAuthCookie,
+  revokeSupabaseSession,
   type Account,
   type AuthUser,
   type Databases,
@@ -71,7 +72,7 @@ export async function attachSessionToContext(
         path: "/",
         httpOnly: true,
         secure: process.env.NODE_ENV === "production",
-        sameSite: "Lax",
+        sameSite: "lax",
         maxAge: 60 * 60 * 24 * 30, // 30 days
       });
     }
@@ -88,7 +89,7 @@ export async function attachSessionToContext(
       return authResult.user;
     },
     async deleteSession() {
-      // Handled on logout
+      await revokeSupabaseSession(effectiveAccessToken);
     },
   };
 

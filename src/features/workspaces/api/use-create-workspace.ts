@@ -4,7 +4,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 
 import { client } from "@/lib/rpc";
 
-type ResponseType = InferResponseType<typeof client.api.workspaces["$post"]>;
+type ResponseType = InferResponseType<typeof client.api.workspaces["$post"], 200>;
 type RequestType = InferRequestType<typeof client.api.workspaces["$post"]>;
 
 export const useCreateWorkspace = () => {
@@ -23,7 +23,7 @@ export const useCreateWorkspace = () => {
         throw new Error(errorData?.error || "Failed to create workspace");
       }
 
-      return await response.json();
+      return (await response.json()) as ResponseType;
     },
     onSuccess: () => {
       toast.success("Workspace created");

@@ -69,7 +69,7 @@ async function notifyReviewers(
           body: `Permission: ${request.permissionKey}`,
           entityType: "access_request",
           entityId: request.id,
-          actionUrl: `/workspaces/${workspaceId}/settings/requests`,
+          actionUrl: `/workspaces/${workspaceId}/requests`,
         });
       }
     }
@@ -252,6 +252,16 @@ const app = new Hono()
         }, 403);
       }
 
+      if (grantType === "TIME_LIMITED") {
+        if (!expiresAt) {
+          return c.json({ error: "expiresAt is required for TIME_LIMITED grants" }, 400);
+        }
+        const parsedExpiry = new Date(expiresAt);
+        if (isNaN(parsedExpiry.getTime()) || parsedExpiry <= new Date()) {
+          return c.json({ error: "expiresAt must be a valid future timestamp" }, 400);
+        }
+      }
+
       // Update request status
       await databases.updateDocument(DATABASE_ID, ACCESS_REQUESTS_ID, requestId, {
         status: "APPROVED",
@@ -301,7 +311,7 @@ const app = new Hono()
           body: `Your request for '${request.permissionKey}' was approved (${grantType.toLowerCase().replace("_", " ")}).`,
           entityType: "access_request",
           entityId: requestId,
-          actionUrl: `/workspaces/${workspaceId}/settings/my-requests`,
+          actionUrl: `/workspaces/${workspaceId}/requests`,
         });
       }
 
@@ -356,7 +366,7 @@ const app = new Hono()
           body: reviewNote ? `Reason: ${reviewNote}` : `Your request for '${request.permissionKey}' was denied.`,
           entityType: "access_request",
           entityId: requestId,
-          actionUrl: `/workspaces/${workspaceId}/settings/my-requests`,
+          actionUrl: `/workspaces/${workspaceId}/requests`,
         });
       }
 

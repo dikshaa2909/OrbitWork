@@ -10,7 +10,7 @@ import { TaskStatus } from "@/features/tasks/types";
 import { getMember } from "@/features/members/utils";
 import { Role } from "@/features/roles/types";
 
-import { generateInviteCode } from "@/lib/utils";
+import { generateSecureInviteCode, WORKSPACE_INVITE_ALPHABET } from "@/lib/invite-code";
 import { sessionMiddleware } from "@/lib/session-middleware";
 import { withWorkspaceAuth } from "@/lib/auth-middleware";
 import {
@@ -27,7 +27,8 @@ import {
   BATCHES_ID,
 } from "@/config";
 import { HIERARCHY_LEVELS } from "@/lib/permissions/catalog";
-import { getEffectivePermissions } from "@/lib/permissions/engine";
+import { getEffectivePermissions, isProfileOwner } from "@/lib/permissions/engine";
+import { logPermissionAudit } from "@/lib/permissions/server";
 
 import { Workspace } from "../types";
 import { createWorkspaceSchema, updateWorkspaceSchema } from "../schemas";
@@ -127,6 +128,9 @@ const app = new Hono()
               [Query.equal("roleId", previewRoleId), Query.equal("allowed", true)]
             ),
           ]);
+          if (!previewRoleDoc || previewRoleDoc.workspaceId !== c.get("workspaceId")) {
+            return c.json({ error: "Preview role not found in this workspace" }, 403);
+          }
           const previewMap: Record<string, boolean> = {};
           for (const p of permsDocs.documents) {
             previewMap[p.permissionKey] = true;
@@ -258,12 +262,19 @@ const app = new Hono()
       let uploadedImageUrl: string | undefined;
 
       if (image instanceof File) {
-        const file = await storage.createFile(IMAGES_BUCKET_ID, ID.unique(), image);
+        try {
+          const file = await storage.createFile(IMAGES_BUCKET_ID, ID.unique(), image);
 
-        uploadedImageUrl = storage.getFileUrl(
-          IMAGES_BUCKET_ID,
-          file.$id || file.id
-        );
+          uploadedImageUrl = storage.getFileUrl(
+            IMAGES_BUCKET_ID,
+            file.$id || file.id
+          );
+        } catch (err) {
+          return c.json(
+            { error: err instanceof Error ? err.message : "Invalid workspace image upload" },
+            400
+          );
+        }
       }
 
       const workspace = await databases.createDocument(
@@ -275,7 +286,7 @@ const app = new Hono()
           type: type || "STARTUP",
           userId: user.$id,
           imageUrl: uploadedImageUrl,
-          inviteCode: generateInviteCode(6),
+          inviteCode: generateSecureInviteCode(10, WORKSPACE_INVITE_ALPHABET),
         }
       );
 
@@ -343,12 +354,19 @@ const app = new Hono()
       let uploadedImageUrl: string | undefined;
 
       if (image instanceof File) {
-        const file = await storage.createFile(IMAGES_BUCKET_ID, ID.unique(), image);
+        try {
+          const file = await storage.createFile(IMAGES_BUCKET_ID, ID.unique(), image);
 
-        uploadedImageUrl = storage.getFileUrl(
-          IMAGES_BUCKET_ID,
-          file.$id || file.id
-        );
+          uploadedImageUrl = storage.getFileUrl(
+            IMAGES_BUCKET_ID,
+            file.$id || file.id
+          );
+        } catch (err) {
+          return c.json(
+            { error: err instanceof Error ? err.message : "Invalid workspace image upload" },
+            400
+          );
+        }
       } else {
         uploadedImageUrl = image;
       }
@@ -447,12 +465,53 @@ const app = new Hono()
         return c.json({ error: "Cannot transfer ownership to yourself" }, 400);
       }
 
-      await databases.updateDocument(DATABASE_ID, MEMBERS_ID, currentMemberId, {
-        role: MemberRole.ADMIN,
+      const adminDatabases = getAdminDatabases("workspaces:transfer-ownership");
+      const rolesRes = await adminDatabases
+        .listDocuments<{ id?: string; $id?: string; name: string; level: number; isSystem?: boolean }>(
+          DATABASE_ID,
+          ROLES_ID,
+          [Query.equal("workspaceId", workspaceId)]
+        )
+        .catch(() => ({
+          documents: [] as Array<{
+            id?: string;
+            $id?: string;
+            name: string;
+            level: number;
+            isSystem?: boolean;
+          }>,
+        }));
+
+      const ownerRole = rolesRes.documents.find(
+        (r) => (r.isSystem && r.level === HIERARCHY_LEVELS.OWNER) || r.name.toLowerCase() === "owner"
+      );
+      const adminRole = rolesRes.documents.find(
+        (r) => (r.isSystem && r.level === HIERARCHY_LEVELS.ADMIN) || r.name.toLowerCase() === "admin"
+      );
+
+      await adminDatabases.updateDocument(DATABASE_ID, WORKSPACES_ID, workspaceId, {
+        userId: targetMember.userId,
       });
 
-      await databases.updateDocument(DATABASE_ID, MEMBERS_ID, targetId, {
-        role: MemberRole.OWNER,
+      await Promise.all([
+        adminDatabases.updateDocument(DATABASE_ID, MEMBERS_ID, currentMemberId, {
+          role: MemberRole.ADMIN,
+          ...(adminRole ? { roleId: adminRole.$id || adminRole.id } : {}),
+        }),
+        adminDatabases.updateDocument(DATABASE_ID, MEMBERS_ID, targetId, {
+          role: MemberRole.OWNER,
+          ...(ownerRole ? { roleId: ownerRole.$id || ownerRole.id } : {}),
+        }),
+      ]);
+
+      await logPermissionAudit(databases, {
+        workspaceId,
+        actorMemberId: currentMemberId,
+        action: "ASSIGN",
+        entityType: "MEMBER_ROLE",
+        entityId: targetId,
+        oldValues: { ownerMemberId: currentMemberId },
+        newValues: { ownerMemberId: targetId, newOwnerUserId: targetMember.userId },
       });
 
       return c.json({ success: true, message: "Ownership transferred successfully" });
@@ -470,7 +529,7 @@ const app = new Hono()
         WORKSPACES_ID,
         workspaceId,
         {
-          inviteCode: generateInviteCode(6),
+          inviteCode: generateSecureInviteCode(10, WORKSPACE_INVITE_ALPHABET),
         }
       );
 
@@ -624,19 +683,16 @@ const app = new Hono()
         );
       }
 
-      const isOwner =
-        profile.isWorkspaceOwner === true ||
-        (profile.role.isSystem && profile.role.level === 0);
-      if (!isOwner) {
+      if (!isProfileOwner(profile, workspace)) {
         const roleLevelMap: Record<MemberRole, number> = {
-          [MemberRole.OWNER]: 0,
-          [MemberRole.ADMIN]: 10,
-          [MemberRole.PROJECT_MANAGER]: 30,
-          [MemberRole.MEMBER]: 50,
-          [MemberRole.VIEWER]: 80,
-          [MemberRole.GUEST]: 90,
+          [MemberRole.OWNER]: HIERARCHY_LEVELS.OWNER,
+          [MemberRole.ADMIN]: HIERARCHY_LEVELS.ADMIN,
+          [MemberRole.PROJECT_MANAGER]: HIERARCHY_LEVELS.PROJECT_MANAGER,
+          [MemberRole.MEMBER]: HIERARCHY_LEVELS.MEMBER,
+          [MemberRole.VIEWER]: HIERARCHY_LEVELS.VIEWER,
+          [MemberRole.GUEST]: HIERARCHY_LEVELS.GUEST,
         };
-        const targetLevel = roleLevelMap[role] ?? 50;
+        const targetLevel = roleLevelMap[role] ?? HIERARCHY_LEVELS.MEMBER;
         if (targetLevel <= profile.role.level) {
           return c.json(
             { error: "Cannot invite to a role at or above your own level" },
@@ -684,14 +740,19 @@ const app = new Hono()
     "/:workspaceId/invites/:inviteId",
     withWorkspaceAuth({ permission: "invites:manage", includeCollegePersona: false }),
     async (c) => {
+      const workspaceId = c.get("workspaceId");
       const { inviteId } = c.req.param();
       const adminDatabases = getAdminDatabases("workspaces:invites.delete");
 
-      try {
-        await adminDatabases.deleteDocument(DATABASE_ID, "invitations", inviteId);
-      } catch {
-        // ignore
+      const existingInvite = await adminDatabases
+        .getDocument<{ workspaceId?: string }>(DATABASE_ID, "invitations", inviteId)
+        .catch(() => null);
+
+      if (!existingInvite || existingInvite.workspaceId !== workspaceId) {
+        return c.json({ error: "Invite not found in this workspace" }, 404);
       }
+
+      await adminDatabases.deleteDocument(DATABASE_ID, "invitations", inviteId);
 
       return c.json({ data: { id: inviteId } });
     }

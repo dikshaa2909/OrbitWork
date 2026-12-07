@@ -116,10 +116,7 @@ export function can(
 
   // 1. Owner always allowed: MUST come from system flag + level 0 OR workspace ownership
   // A custom role named "Owner" gets NO bypass!
-  const isOwner =
-    member.isWorkspaceOwner === true ||
-    (role.isSystem === true && role.level === HIERARCHY_LEVELS.OWNER);
-  if (isOwner) {
+  if (isProfileOwner(member)) {
     return true;
   }
 
@@ -263,12 +260,8 @@ export function getEffectivePermissions(
     return {};
   }
 
-  // Real Owner (workspace creator or system level-0 Owner) gets all catalog permissions
-  // serialized as a plain JSON-safe dictionary (never a custom role merely named "Owner").
-  const isOwner =
-    member.isWorkspaceOwner === true ||
-    (member.role.isSystem === true && member.role.level === HIERARCHY_LEVELS.OWNER);
-  if (isOwner) {
+  // 1. Owner always allowed (never a custom role merely named "Owner")
+  if (isProfileOwner(member)) {
     const all: Record<string, boolean> = {};
     for (const perm of PERMISSIONS_CATALOG) {
       all[perm.key] = true;
@@ -309,4 +302,100 @@ export function getEffectivePermissions(
   }
 
   return result;
+}
+
+/**
+ * Returns true strictly for the true workspace creator/owner or a level-0 system Owner role.
+ */
+export function isProfileOwner(
+  profile: MemberPermissionProfile | null | undefined,
+  workspace?: { userId?: string } | null
+): boolean {
+  if (!profile || !profile.role) return false;
+  if (workspace?.userId) {
+    if (profile.userId === workspace.userId) return true;
+  } else if (profile.isWorkspaceOwner === true) {
+    return true;
+  }
+  return profile.role.isSystem === true && profile.role.level === HIERARCHY_LEVELS.OWNER;
+}
+
+/**
+ * Validates strict hierarchy rank rules before assigning or modifying a role:
+ * - Target level 0 (Owner) can only be assigned by the actual workspace owner (`workspace.userId`).
+ * - Non-owners can only assign roles strictly below their own level (`targetRoleLevel > actorProfile.role.level`).
+ */
+export function assertCanAssignRole(
+  actorProfile: MemberPermissionProfile | null | undefined,
+  targetRoleLevel: number,
+  workspace?: { userId?: string } | null
+): { allowed: boolean; reason?: string } {
+  if (!actorProfile || !actorProfile.role) {
+    return { allowed: false, reason: "Unauthorized" };
+  }
+
+  const isCreatorOwner = workspace?.userId
+    ? actorProfile.userId === workspace.userId
+    : actorProfile.isWorkspaceOwner === true;
+
+  if (targetRoleLevel <= HIERARCHY_LEVELS.OWNER) {
+    if (!isCreatorOwner) {
+      return {
+        allowed: false,
+        reason: "Only the workspace owner can assign Owner-level roles",
+      };
+    }
+    return { allowed: true };
+  }
+
+  if (isProfileOwner(actorProfile, workspace)) {
+    return { allowed: true };
+  }
+
+  if (targetRoleLevel <= actorProfile.role.level) {
+    return {
+      allowed: false,
+      reason: "Cannot assign or manage a role at or above your own privilege level",
+    };
+  }
+
+  return { allowed: true };
+}
+
+/**
+ * Returns the active ONE_TIME grant that satisfies `permissionKey` when the user
+ * does not already hold the permission through their workspace/project role.
+ */
+export function findMatchingOneTimeGrant(
+  member: MemberPermissionProfile | null | undefined,
+  permissionKey: string,
+  context?: PermissionContext
+): PermissionGrantData | null {
+  if (!member || !member.role || isProfileOwner(member)) return null;
+
+  let effectiveRole = member.role;
+  if (context?.projectId && member.projectOverrides && member.projectOverrides[context.projectId]) {
+    effectiveRole = member.projectOverrides[context.projectId];
+    if (effectiveRole.isSystem === true && effectiveRole.level === HIERARCHY_LEVELS.OWNER) {
+      return null;
+    }
+  }
+
+  if (hasKey(effectiveRole.permissions, permissionKey)) {
+    return null;
+  }
+
+  if (!member.grants || member.grants.length === 0) return null;
+  const now = new Date();
+  for (const grant of member.grants) {
+    if (grant.revoked) continue;
+    if (grant.grantType !== "ONE_TIME") continue;
+    if (grant.permissionKey !== permissionKey) continue;
+    if (grant.expiresAt && new Date(grant.expiresAt) <= now) continue;
+    if (grant.usesRemaining !== undefined && grant.usesRemaining !== null && grant.usesRemaining <= 0) continue;
+    if (grant.resourceId && context?.projectId && grant.resourceId !== context.projectId) continue;
+    return grant;
+  }
+
+  return null;
 }

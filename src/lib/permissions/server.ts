@@ -1,6 +1,6 @@
 import "server-only";
 
-import { Databases, ID, Query, getAdminDatabases } from "@/lib/supabase";
+import { Databases, ID, Query, getAdminDatabases, getSupabaseAdminClient } from "@/lib/supabase";
 import {
   DATABASE_ID,
   MEMBERS_ID,
@@ -136,32 +136,21 @@ export async function resolveWorkspaceMemberProfile(
     const [roleDoc, permDocs] = roleAndPerms;
     const dbPermissions = permDocs.documents.map((p) => p.permissionKey);
 
-    const normalizedName = (roleDoc.name || "").toUpperCase().replace(/\s+/g, "_");
-    const systemTemplate =
-      SYSTEM_ROLE_TEMPLATES[normalizedName as keyof typeof SYSTEM_ROLE_TEMPLATES] ||
-      (roleDoc.level <= HIERARCHY_LEVELS.OWNER
-        ? SYSTEM_ROLE_TEMPLATES.OWNER
-        : roleDoc.level <= HIERARCHY_LEVELS.ADMIN
-        ? SYSTEM_ROLE_TEMPLATES.ADMIN
-        : roleDoc.level <= HIERARCHY_LEVELS.PROJECT_MANAGER
-        ? SYSTEM_ROLE_TEMPLATES.PROJECT_MANAGER
-        : null);
-
-    const mergedPermissions = Array.from(
-      new Set([...dbPermissions, ...(systemTemplate?.permissions || [])])
-    );
-
+    // Strictly honor DB-configured role_permissions so custom roles cannot spoof
+    // system privileges by name/level and system role revocations are never overridden.
     roleData = {
       id: roleDoc.$id || roleDoc.id,
       name: roleDoc.name,
       level: roleDoc.level ?? HIERARCHY_LEVELS.MEMBER,
       isSystem: roleDoc.isSystem ?? false,
       color: roleDoc.color || "#6366f1",
-      permissions: mergedPermissions,
+      permissions: dbPermissions,
     };
   } else {
+    const safeRoleKey =
+      rawMember.role === "OWNER" && !isWorkspaceOwner ? "MEMBER" : rawMember.role;
     const fallbackTemplate =
-      SYSTEM_ROLE_TEMPLATES[rawMember.role] || SYSTEM_ROLE_TEMPLATES.MEMBER;
+      SYSTEM_ROLE_TEMPLATES[safeRoleKey] || SYSTEM_ROLE_TEMPLATES.MEMBER;
     roleData = {
       name: fallbackTemplate.name,
       level: fallbackTemplate.level,
@@ -344,4 +333,50 @@ export async function logPermissionAudit(
   } catch (err) {
     console.warn("Notice: permission audit logging skipped (table may not exist yet):", err);
   }
+}
+
+/**
+ * Batch-hydrates member records (`name`, `email`) from `public.profiles` in a single query,
+ * eliminating N+1 `auth.admin.getUserById()` HTTP loops across workspace endpoints.
+ */
+export async function hydrateWorkspaceMembers<
+  T extends { userId: string; name?: string; email?: string }
+>(members: T[]): Promise<Array<T & { name: string; email: string }>> {
+  if (members.length === 0) return [];
+
+  const userIds = Array.from(
+    new Set(members.map((m) => m.userId).filter(Boolean))
+  );
+
+  const profileMap = new Map<string, { name: string; email: string }>();
+  if (userIds.length > 0) {
+    try {
+      const { data: profileRows } = await getSupabaseAdminClient()
+        .from("profiles")
+        .select("id, name, email")
+        .in("id", userIds);
+
+      for (const row of (profileRows || []) as Array<{
+        id: string;
+        name?: string | null;
+        email?: string | null;
+      }>) {
+        profileMap.set(row.id, {
+          name: row.name || row.email || "Member",
+          email: row.email || "",
+        });
+      }
+    } catch {
+      // Fallback to existing member fields
+    }
+  }
+
+  return members.map((m) => {
+    const prof = profileMap.get(m.userId);
+    return {
+      ...m,
+      name: m.name || prof?.name || prof?.email || "Member",
+      email: m.email || prof?.email || "",
+    };
+  });
 }

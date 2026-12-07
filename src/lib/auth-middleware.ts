@@ -4,9 +4,11 @@ import type { Context } from "hono";
 import { createMiddleware } from "hono/factory";
 
 import {
+  ACADEMIC_TEAM_MEMBERS_ID,
   ACADEMIC_TEAMS_ID,
   ACCESS_REQUESTS_ID,
   BATCHES_ID,
+  CHANNEL_MEMBERS_ID,
   CHANNELS_ID,
   DATABASE_ID,
   INVITE_LINKS_ID,
@@ -17,6 +19,7 @@ import {
   SPRINTS_ID,
   SUBMISSIONS_ID,
   TASKS_ID,
+  TEAM_GUIDES_ID,
   TEAMS_ID,
 } from "@/config";
 import type { Batch, AcademicTeam, Milestone, Submission } from "@/features/college/types";
@@ -26,17 +29,19 @@ import type { Workspace } from "@/features/workspaces/types";
 import { resolveCollegePersona, type CollegePersonaData } from "@/lib/college/persona";
 import {
   can,
+  findMatchingOneTimeGrant,
   type MemberPermissionProfile,
   type PermissionContext,
   type RoleData,
 } from "@/lib/permissions/engine";
 import {
+  consumeGrant,
   getMemberPermissionProfile,
   resolveWorkspaceMemberProfile,
 } from "@/lib/permissions/server";
 import { attachSessionToContext, type SessionVariables } from "@/lib/session-middleware";
 import type { Databases } from "@/lib/supabase";
-import { getAdminDatabases } from "@/lib/supabase";
+import { getAdminDatabases, Query } from "@/lib/supabase";
 
 export type WorkspaceMemberContext = Member & {
   id: string;
@@ -302,11 +307,26 @@ export const withWorkspaceAuth = (options?: WithWorkspaceAuthOptions) =>
       );
     }
 
+    const consumedGrantIds = new Set<string>();
+    const adminDbForGrants = getAdminDatabases("permissions:consume-grant");
+
     const permissionsContext: WorkspacePermissionsContext = {
       role: resolved.profile.role,
       effective: resolved.effectivePermissions,
-      can: (permissionKey: string, ctx?: PermissionContext) =>
-        can(resolved.profile, permissionKey, ctx),
+      can: (permissionKey: string, ctx?: PermissionContext) => {
+        const matchedGrant = findMatchingOneTimeGrant(
+          resolved.profile,
+          permissionKey,
+          ctx
+        );
+        const allowed = can(resolved.profile, permissionKey, ctx);
+        if (allowed && matchedGrant?.id && !consumedGrantIds.has(matchedGrant.id)) {
+          consumedGrantIds.add(matchedGrant.id);
+          matchedGrant.usesRemaining = Math.max(0, (matchedGrant.usesRemaining ?? 1) - 1);
+          void consumeGrant(adminDbForGrants, matchedGrant.id);
+        }
+        return allowed;
+      },
     };
 
     // 4. Resolve collegePersona when workspace is COLLEGE (or explicitly requested)
@@ -318,21 +338,22 @@ export const withWorkspaceAuth = (options?: WithWorkspaceAuthOptions) =>
       ? await resolveCollegePersona(resolved.profile, user.$id)
       : null;
 
-    // 5. Optional declarative permission check
+    // 5. Optional declarative permission check (synchronously consumes ONE_TIME grants before next())
     if (options?.permission) {
       const keys = Array.isArray(options.permission) ? options.permission : [options.permission];
       const permCtx = options.getPermissionContext ? options.getPermissionContext(c) : undefined;
-      const allowed = keys.some((k) => permissionsContext.can(k, permCtx));
-      if (!allowed) {
-        const primaryKey = keys[0];
-        return c.json(
-          {
-            error: `Forbidden: '${primaryKey}' permission required`,
-            requiredPermission: primaryKey,
-            canRequest: true,
-          },
-          403
-        );
+      const matchedKey = keys.find((k) => can(resolved.profile, k, permCtx));
+      if (!matchedKey) {
+        return deny(c, keys[0]);
+      }
+      const oneTimeGrant = findMatchingOneTimeGrant(resolved.profile, matchedKey, permCtx);
+      if (oneTimeGrant?.id && !consumedGrantIds.has(oneTimeGrant.id)) {
+        const consumed = await consumeGrant(adminDbForGrants, oneTimeGrant.id);
+        if (!consumed) {
+          return deny(c, matchedKey);
+        }
+        consumedGrantIds.add(oneTimeGrant.id);
+        oneTimeGrant.usesRemaining = Math.max(0, (oneTimeGrant.usesRemaining ?? 1) - 1);
       }
     }
 
@@ -367,6 +388,142 @@ export const withWorkspaceAuth = (options?: WithWorkspaceAuthOptions) =>
 
     await next();
   });
+
+export function deny(c: Context, keyOrMessage?: string) {
+  const isPermissionKey = Boolean(keyOrMessage && keyOrMessage.includes(":"));
+  return c.json(
+    {
+      error: isPermissionKey
+        ? `Forbidden: '${keyOrMessage}' permission required`
+        : keyOrMessage || "Forbidden: insufficient permissions",
+      ...(isPermissionKey ? { requiredPermission: keyOrMessage } : {}),
+      canRequest: true,
+    },
+    403
+  );
+}
+
+export interface ChannelRecord {
+  id: string;
+  workspace_id: string;
+  type: "DM" | "WORKSPACE" | "PROJECT" | "TEAM" | "PRIVATE";
+  team_id?: string | null;
+  project_id?: string | null;
+  is_archived?: boolean;
+}
+
+/**
+ * Verifies that `(userId, memberId)` is authorized to access `channelId`:
+ * - `DM` / `PRIVATE`: requires explicit membership in `channel_members`.
+ * - `team_id` academic channels: requires `channel_members`, `team_guides`, or `academic_team_members`.
+ * - `PROJECT`: requires `channel_members`, or read-only `chat:channels.view_all` when `mode === "read"`.
+ * - `WORKSPACE`: requires workspace membership.
+ */
+export async function assertChannelAccess(
+  databases: Databases,
+  channelId: string,
+  userId: string,
+  memberId?: string,
+  options?: { profile?: MemberPermissionProfile; mode?: "read" | "write" }
+): Promise<
+  | { allowed: true; channel: ChannelRecord; isMember: boolean }
+  | { allowed: false; status: 401 | 403 | 404; error: string }
+> {
+  const adminDatabases = getAdminDatabases("chat:assert-channel-access");
+  const channel = await adminDatabases
+    .getDocument<ChannelRecord>(DATABASE_ID, CHANNELS_ID, channelId)
+    .catch(() => null);
+
+  if (!channel) {
+    return { allowed: false, status: 404, error: "Channel not found" };
+  }
+
+  let effectiveMemberId = memberId;
+  if (!effectiveMemberId) {
+    const wsMembers = await adminDatabases
+      .listDocuments<Member>(DATABASE_ID, MEMBERS_ID, [
+        Query.equal("workspaceId", channel.workspace_id),
+        Query.equal("userId", userId),
+        Query.limit(1),
+      ])
+      .catch(() => ({ total: 0, documents: [] as Member[] }));
+    if (wsMembers.documents.length === 0) {
+      return { allowed: false, status: 401, error: "Unauthorized" };
+    }
+    effectiveMemberId = wsMembers.documents[0].$id || wsMembers.documents[0].id;
+  }
+
+  const membership = await adminDatabases
+    .listDocuments<{ id?: string }>(DATABASE_ID, CHANNEL_MEMBERS_ID, [
+      Query.equal("channel_id", channelId),
+      Query.equal("member_id", userId),
+      Query.limit(1),
+    ])
+    .catch(() => ({ documents: [] as Array<{ id?: string }> }));
+
+  const isMember = membership.documents.length > 0;
+  if (isMember) {
+    return { allowed: true, channel, isMember: true };
+  }
+
+  if (channel.type === "DM") {
+    return {
+      allowed: false,
+      status: 403,
+      error: "Forbidden: Not a participant of this direct message",
+    };
+  }
+
+  if (channel.team_id) {
+    const candidateIds = effectiveMemberId ? [effectiveMemberId, userId] : [userId];
+    const [guideRows, teamMemberRows] = await Promise.all([
+      adminDatabases
+        .listDocuments<{ id?: string }>(DATABASE_ID, TEAM_GUIDES_ID, [
+          Query.equal("team_id", channel.team_id),
+          Query.contains("guide_member_id", candidateIds),
+          Query.limit(1),
+        ])
+        .catch(() => ({ documents: [] as Array<{ id?: string }> })),
+      adminDatabases
+        .listDocuments<{ id?: string }>(DATABASE_ID, ACADEMIC_TEAM_MEMBERS_ID, [
+          Query.equal("team_id", channel.team_id),
+          Query.contains("member_id", candidateIds),
+          Query.limit(1),
+        ])
+        .catch(() => ({ documents: [] as Array<{ id?: string }> })),
+    ]);
+
+    if (guideRows.documents.length > 0 || teamMemberRows.documents.length > 0) {
+      return { allowed: true, channel, isMember: true };
+    }
+
+    return {
+      allowed: false,
+      status: 403,
+      error: "Forbidden: Academic team channels are restricted to group students and assigned faculty guide",
+    };
+  }
+
+  if (channel.type === "WORKSPACE") {
+    return { allowed: true, channel, isMember: false };
+  }
+
+  if (
+    channel.type === "PROJECT" &&
+    options?.mode === "read" &&
+    options.profile &&
+    can(options.profile, "chat:channels.view_all")
+  ) {
+    return { allowed: true, channel, isMember: false };
+  }
+
+  void databases;
+  return {
+    allowed: false,
+    status: 403,
+    error: "Forbidden: Not a member of this channel",
+  };
+}
 
 /**
  * Verifies that `candidateMemberId` is a valid `public.members.id` (TEXT) record

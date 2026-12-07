@@ -3,7 +3,8 @@ import { z } from "zod";
 import { zValidator } from "@hono/zod-validator";
 import { sessionMiddleware } from "@/lib/session-middleware";
 import { withWorkspaceAuth } from "@/lib/auth-middleware";
-import { ID, Query, getAdminDatabases } from "@/lib/supabase";
+import { generateSecureInviteCode } from "@/lib/invite-code";
+import { ID, Query, getAdminDatabases, getSupabaseAdminClient } from "@/lib/supabase";
 import {
   DATABASE_ID,
   MEMBERS_ID,
@@ -17,7 +18,8 @@ import {
   CHANNELS_ID,
   CHANNEL_MEMBERS_ID,
 } from "@/config";
-import { can } from "@/lib/permissions/engine";
+import { HIERARCHY_LEVELS } from "@/lib/permissions/catalog";
+import { assertCanAssignRole, can, isProfileOwner } from "@/lib/permissions/engine";
 import { promoteAcademicTeamLead } from "@/lib/college/team-lead";
 import type { InviteLink } from "@/features/access-requests/types";
 import { Workspace } from "@/features/workspaces/types";
@@ -75,6 +77,8 @@ const app = new Hono()
     withWorkspaceAuth({ includeCollegePersona: false }),
     async (c) => {
       const databases = c.get("databases");
+      const workspace = c.get("workspace");
+      const member = c.get("member");
       const profile = c.get("permissionProfile");
       const {
         workspaceId,
@@ -87,10 +91,17 @@ const app = new Hono()
         maxUses,
       } = c.req.valid("json");
 
-      const isOwner =
-        profile.isWorkspaceOwner === true ||
-        (profile.role.isSystem && profile.role.level === 0);
-      const isHod = isOwner || profile.role.level <= 10;
+      const isOwner = isProfileOwner(profile, workspace);
+      const isHod = isOwner || profile.role.level <= HIERARCHY_LEVELS.ADMIN;
+
+      const TARGET_ROLE_LEVELS: Record<string, number> = {
+        ADMIN: HIERARCHY_LEVELS.ADMIN,
+        FACULTY_GUIDE: HIERARCHY_LEVELS.PROJECT_MANAGER,
+        STUDENT_LEAD: HIERARCHY_LEVELS.TEAM_LEAD,
+        STUDENT: HIERARCHY_LEVELS.MEMBER,
+        MEMBER: HIERARCHY_LEVELS.MEMBER,
+        VIEWER: HIERARCHY_LEVELS.VIEWER,
+      };
 
       // Hierarchical Permission Gates
       if (target_role === "FACULTY_GUIDE") {
@@ -112,25 +123,75 @@ const app = new Hono()
         return c.json({ error: "Forbidden", requiredPermission: "invites:manage", canRequest: true }, 403);
       }
 
+      if (target_role) {
+        const requestedLevel = TARGET_ROLE_LEVELS[target_role];
+        if (requestedLevel !== undefined) {
+          const targetRoleCheck = assertCanAssignRole(profile, requestedLevel, workspace);
+          if (!targetRoleCheck.allowed) {
+            return c.json(
+              {
+                error:
+                  targetRoleCheck.reason ||
+                  "Cannot create invite link for a role at or above your own level",
+              },
+              403
+            );
+          }
+        }
+      }
+
       // Anti-escalation & workspace-scoping checks
-      if (!isOwner && roleId) {
-        try {
-          const targetRole = await databases.getDocument<{ level: number; workspaceId?: string }>(DATABASE_ID, ROLES_ID, roleId);
-          if (targetRole.workspaceId && targetRole.workspaceId !== workspaceId) {
-            return c.json({ error: "Role does not belong to this workspace" }, 400);
-          }
-          if (targetRole.level <= profile.role.level) {
-            return c.json({ error: "Cannot create invite link for a role at or above your own level" }, 403);
-          }
-        } catch { /* role not found */ }
+      if (roleId) {
+        const targetRole = await databases
+          .getDocument<{ level: number; workspaceId?: string }>(DATABASE_ID, ROLES_ID, roleId)
+          .catch(() => null);
+        if (!targetRole || (targetRole.workspaceId && targetRole.workspaceId !== workspaceId)) {
+          return c.json({ error: "Role does not belong to this workspace" }, 400);
+        }
+        const roleCheck = assertCanAssignRole(profile, targetRole.level, workspace);
+        if (!roleCheck.allowed) {
+          return c.json(
+            {
+              error:
+                roleCheck.reason ||
+                "Cannot create invite link for a role at or above your own level",
+            },
+            403
+          );
+        }
       }
 
       if (academic_team_id) {
         const team = await databases
-          .getDocument<{ workspace_id: string }>(DATABASE_ID, ACADEMIC_TEAMS_ID, academic_team_id)
+          .getDocument<{ workspace_id: string; lead_member_id?: string | null }>(
+            DATABASE_ID,
+            ACADEMIC_TEAMS_ID,
+            academic_team_id
+          )
           .catch(() => null);
         if (!team || team.workspace_id !== workspaceId) {
           return c.json({ error: "Academic team does not belong to this workspace" }, 400);
+        }
+
+        if (!isHod && !can(profile, "college:batches.manage")) {
+          const guideMatch = await databases
+            .listDocuments<{ $id: string }>(DATABASE_ID, TEAM_GUIDES_ID, [
+              Query.equal("team_id", academic_team_id),
+              Query.equal("guide_member_id", member.id),
+              Query.limit(1),
+            ])
+            .catch(() => ({ documents: [] }));
+
+          const isAssignedGuide = guideMatch.documents.length > 0;
+          const isTeamLeadForStudentInvite =
+            team.lead_member_id === member.id && target_role !== "STUDENT_LEAD";
+
+          if (!isAssignedGuide && !isTeamLeadForStudentInvite) {
+            return c.json(
+              { error: "Only HOD, assigned guide, or team lead can mint invites for this academic team" },
+              403
+            );
+          }
         }
       }
 
@@ -143,7 +204,7 @@ const app = new Hono()
         }
       }
 
-      const code = Math.random().toString(36).slice(2, 12).toUpperCase();
+      const code = generateSecureInviteCode(10);
 
       const link = await databases.createDocument<InviteLink>(
         DATABASE_ID, INVITE_LINKS_ID, ID.unique(),
@@ -482,23 +543,26 @@ const app = new Hono()
         });
       }
 
-      // Atomic use consumption: UPDATE ... WHERE uses < maxUses AND revoked = false RETURNING
+      // Atomic compare-and-swap use consumption (since accept_workspace_invite_code is primary path)
       let consumed = false;
-      try {
-        const rpcRows = await adminDatabases.rpc<Array<InviteLink>>(
-          "consume_invite_link_use",
-          { p_code: normalizedCode }
-        );
-        if (Array.isArray(rpcRows) && rpcRows.length > 0) {
-          consumed = true;
-        }
-      } catch {
-        // Fallback atomic check & update
-        const fresh = await adminDatabases.getDocument<InviteLink>(DATABASE_ID, INVITE_LINKS_ID, linkId);
-        if (!fresh.revoked && (!fresh.maxUses || fresh.uses < fresh.maxUses) && (!fresh.expiresAt || new Date(fresh.expiresAt) > new Date())) {
-          await adminDatabases.updateDocument(DATABASE_ID, INVITE_LINKS_ID, linkId, {
-            uses: fresh.uses + 1,
-          });
+      const fresh = await adminDatabases
+        .getDocument<InviteLink>(DATABASE_ID, INVITE_LINKS_ID, linkId)
+        .catch(() => null);
+      if (
+        fresh &&
+        !fresh.revoked &&
+        (!fresh.maxUses || fresh.uses < fresh.maxUses) &&
+        (!fresh.expiresAt || new Date(fresh.expiresAt) > new Date())
+      ) {
+        const { data: casUpdated } = await getSupabaseAdminClient()
+          .from(INVITE_LINKS_ID)
+          .update({ uses: fresh.uses + 1 })
+          .eq("id", linkId)
+          .eq("uses", fresh.uses)
+          .eq("revoked", false)
+          .select("id")
+          .maybeSingle();
+        if (casUpdated) {
           consumed = true;
         }
       }

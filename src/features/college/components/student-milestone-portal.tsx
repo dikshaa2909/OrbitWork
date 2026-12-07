@@ -2,6 +2,7 @@
 
 import React, { useState } from "react";
 import { format } from "date-fns";
+import { safeExternalUrl } from "@/lib/sanitize";
 import {
   Award,
   CheckCircle2,
@@ -243,7 +244,7 @@ export const StudentMilestonePortal: React.FC<StudentMilestonePortalProps> = ({
                           Submitted File / Link:
                         </span>
                         <a
-                          href={m.submission.file_url || "#"}
+                          href={safeExternalUrl(m.submission.file_url)}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="text-primary hover:underline font-mono inline-flex items-center gap-1 font-semibold"

@@ -3,6 +3,7 @@
 import React, { useState } from "react";
 import Link from "next/link";
 import { format } from "date-fns";
+import { safeExternalUrl } from "@/lib/sanitize";
 import {
   CheckCircle2,
   AlertCircle,
@@ -254,7 +255,7 @@ export const GuideVerificationQueue: React.FC<GuideVerificationQueueProps> = ({
                 {task.submission_file_url && (
                   <div className="pt-1">
                     <a
-                      href={task.submission_file_url}
+                      href={safeExternalUrl(task.submission_file_url)}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="inline-flex items-center gap-1.5 text-xs text-primary hover:underline font-semibold bg-primary/10 px-2.5 py-1 rounded-md transition"

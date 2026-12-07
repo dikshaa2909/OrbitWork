@@ -3,7 +3,7 @@ import { Hono } from "hono";
 import { zValidator } from "@hono/zod-validator";
 import { endOfMonth, startOfMonth, subMonths } from "date-fns";
 
-import { ID, Query, DocumentModel, createAdminClient } from "@/lib/supabase";
+import { ID, Query, DocumentModel } from "@/lib/supabase";
 
 import { TaskStatus } from "@/features/tasks/types";
 import { Member } from "@/features/members/types";
@@ -20,8 +20,8 @@ import {
 } from "@/config";
 import { verifyWorkspaceMemberId, withWorkspaceAuth } from "@/lib/auth-middleware";
 import { Context } from "hono";
-import { can } from "@/lib/permissions/engine";
-import { logPermissionAudit } from "@/lib/permissions/server";
+import { assertCanAssignRole, can } from "@/lib/permissions/engine";
+import { hydrateWorkspaceMembers, logPermissionAudit } from "@/lib/permissions/server";
 import { Role } from "@/features/roles/types";
 
 import { createProjectSchema, updateProjectSchema } from "../schemas";
@@ -48,16 +48,23 @@ const app = new Hono()
       let uploadedImageUrl: string | undefined;
 
       if (image instanceof File) {
-        const file = await storage.createFile(
-          IMAGES_BUCKET_ID,
-          ID.unique(),
-          image,
-        );
+        try {
+          const file = await storage.createFile(
+            IMAGES_BUCKET_ID,
+            ID.unique(),
+            image,
+          );
 
-        uploadedImageUrl = storage.getFileUrl(
-          IMAGES_BUCKET_ID,
-          file.$id || file.id,
-        );
+          uploadedImageUrl = storage.getFileUrl(
+            IMAGES_BUCKET_ID,
+            file.$id || file.id,
+          );
+        } catch (err) {
+          return c.json(
+            { error: err instanceof Error ? err.message : "Invalid project image upload" },
+            400
+          );
+        }
       }
 
       const project = await databases.createDocument(
@@ -125,16 +132,23 @@ const app = new Hono()
       let uploadedImageUrl: string | undefined;
 
       if (image instanceof File) {
-        const file = await storage.createFile(
-          IMAGES_BUCKET_ID,
-          ID.unique(),
-          image,
-        );
+        try {
+          const file = await storage.createFile(
+            IMAGES_BUCKET_ID,
+            ID.unique(),
+            image,
+          );
 
-        uploadedImageUrl = storage.getFileUrl(
-          IMAGES_BUCKET_ID,
-          file.$id || file.id,
-        );
+          uploadedImageUrl = storage.getFileUrl(
+            IMAGES_BUCKET_ID,
+            file.$id || file.id,
+          );
+        } catch (err) {
+          return c.json(
+            { error: err instanceof Error ? err.message : "Invalid project image upload" },
+            400
+          );
+        }
       } else {
         uploadedImageUrl = image;
       } 
@@ -199,7 +213,7 @@ const app = new Hono()
   )
   .get(
     "/:projectId/analytics",
-    withWorkspaceAuth({ resource: "project", includeCollegePersona: false }),
+    withWorkspaceAuth({ resource: "project", permission: "reports:view", includeCollegePersona: false }),
     async (c) => {
       const databases = c.get("databases");
       const member = c.get("member");
@@ -364,12 +378,10 @@ const app = new Hono()
   // List project member overrides
   .get(
     "/:projectId/members",
-    withWorkspaceAuth({ resource: "project", includeCollegePersona: false }),
+    withWorkspaceAuth({ resource: "project", permission: "members:view", includeCollegePersona: false }),
     async (c) => {
       const databases = c.get("databases");
       const { projectId } = c.req.param();
-
-      const { users } = await createAdminClient();
 
       try {
         const pmDocs = await databases.listDocuments<{
@@ -406,21 +418,11 @@ const app = new Hono()
         }
 
         const membersMap = new Map<string, Member>();
-        await Promise.all(
-          membersRes.documents.map(async (m) => {
-            const mId = m.id || (m.$id as string);
-            try {
-              const u = await users.get(m.userId);
-              membersMap.set(mId, {
-                ...m,
-                name: u.name || u.email,
-                email: u.email,
-              });
-            } catch {
-              membersMap.set(mId, m);
-            }
-          })
-        );
+        const hydratedMembers = await hydrateWorkspaceMembers(membersRes.documents);
+        for (const m of hydratedMembers) {
+          const mId = m.id || (m.$id as string);
+          if (mId) membersMap.set(mId, m);
+        }
 
         const projectMembers = pmDocs.documents.map((pm) => {
           const pmId = pm.id || (pm as Record<string, unknown>).$id as string;
@@ -480,6 +482,10 @@ const app = new Hono()
           .catch(() => null);
         if (!targetRole || targetRole.workspaceId !== project.workspaceId) {
           return c.json({ error: "Role does not belong to this workspace" }, 400);
+        }
+        const levelCheck = assertCanAssignRole(profile, targetRole.level, c.get("workspace"));
+        if (!levelCheck.allowed) {
+          return c.json({ error: levelCheck.reason || "Forbidden: cannot assign higher privilege role" }, 403);
         }
       }
 

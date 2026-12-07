@@ -3,6 +3,7 @@
 import React, { useState } from "react";
 import Link from "next/link";
 import { format } from "date-fns";
+import { safeExternalUrl } from "@/lib/sanitize";
 import {
   Users,
   GraduationCap,
@@ -575,7 +576,7 @@ export const CollegeStudentDashboardView: React.FC<CollegeStudentDashboardViewPr
 
                       {sub.file_url && (
                         <a
-                          href={sub.file_url}
+                          href={safeExternalUrl(sub.file_url)}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="text-primary hover:underline text-[11px]"

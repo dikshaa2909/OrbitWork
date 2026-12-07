@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
-    "test": "tsc src/lib/permissions/catalog.ts src/lib/permissions/engine.ts src/lib/permissions/__tests__/engine.test.ts src/lib/permissions/__tests__/api-permissions.test.ts src/lib/permissions/__tests__/flow-audit.test.ts src/lib/permissions/__tests__/security-fixes.test.ts src/lib/permissions/__tests__/http-integration.test.ts --outDir ./node_modules/.cache/test-dist --module commonjs --target es2022 --moduleResolution node --esModuleInterop --skipLibCheck && node --test ./node_modules/.cache/test-dist/__tests__/*.test.js"
+    "test": "tsc src/lib/permissions/catalog.ts src/lib/permissions/engine.ts src/lib/permissions/__tests__/engine.test.ts src/lib/permissions/__tests__/api-permissions.test.ts src/lib/permissions/__tests__/flow-audit.test.ts src/lib/permissions/__tests__/security-fixes.test.ts src/lib/permissions/__tests__/http-integration.test.ts --outDir ./coverage/test-dist --module commonjs --target es2022 --moduleResolution node --esModuleInterop --skipLibCheck && node --test ./coverage/test-dist/__tests__/*.test.js"
   },
   "dependencies": {
     "@hello-pangea/dnd": "^17.0.0",
@@ -39,6 +39,7 @@
     "cmdk": "^1.1.1",
     "date-fns": "^4.1.0",
     "hono": "^4.6.3",
+    "isomorphic-dompurify": "^4.10.0",
     "lucide-react": "^0.447.0",
     "next": "14.2.14",
     "next-themes": "^0.3.0",
